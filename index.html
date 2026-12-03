@@ -40,6 +40,9 @@
     #loading h2 { font-size: 30px; font-weight: 450; letter-spacing: -.04em; margin: 15px 0; }
     #loading p { font-size: 12px; line-height: 1.8; max-width: 420px; }
     #loading.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
+    .shot .masthead, .shot .conditions, .shot .time-control, .shot .bottom,
+    .shot #touch-move, .shot #status, .shot #loading:not(.failed) { display: none; }
+    .shot #scene { pointer-events: none; }
     #status { position: fixed; top: 95px; right: 34px; max-width: 300px; font-size: 11px; background: #f2f5ecee; border-radius: 5px; padding: 10px 14px; display: none; }
     .night .masthead,.night .conditions {color:#dfebe5;}
     .night .mark {border-color:#c8dfd780;}
@@ -116,6 +119,27 @@
     const loading = document.querySelector('#loading');
     const loadingMessage = document.querySelector('#loading-message');
     const query = new URLSearchParams(location.search);
+    const shotMode = query.get('shot') === '1';
+    document.body.classList.toggle('shot', shotMode);
+
+    function readNumber(value, min, max) {
+      if (value == null || value.trim() === '') return null;
+      const number = Number(value);
+      return Number.isFinite(number) && number >= min && number <= max ? number : null;
+    }
+
+    function readCamera(value) {
+      const parts = value?.split(',');
+      if (parts?.length !== 5) return null;
+      const [x,y,z,yaw,pitch] = parts.map((part,i) => {
+        const limits = i < 3 ? [-8000,8000] : i === 3 ? [-Math.PI*2,Math.PI*2] : [-Math.PI/2,Math.PI/2];
+        return readNumber(part, ...limits);
+      });
+      return [x,y,z,yaw,pitch].includes(null) ? null : {x,y,z,yaw,pitch};
+    }
+
+    const captureCamera = readCamera(query.get('cam'));
+    const captureHour = readNumber(query.get('hour'),5,23);
     const touchInput = matchMedia('(pointer:coarse)').matches;
     const mobileDevice = touchInput || innerWidth < 650;
     const compatibilityRequested = query.has('safe');
@@ -125,6 +149,7 @@
       console.error(error);
       delete document.body.dataset.ready;
       loading.classList.remove('hidden');
+      loading.classList.add('failed');
       loading.querySelector('h2').textContent = 'The harbour could not open.';
       if(stage === 'download' && query.get('cdn') !== 'unpkg'){
         loading.querySelector('h2').textContent='Trying another connection…';
@@ -220,7 +245,7 @@
           controls.target.set(49, 19, 10);
           fitShipInPortrait();
         } else {
-          camera.position.set(-285, 145, 355);
+          camera.position.set(-310, 148, 410);
           controls.target.set(65, 18, -12);
         }
         controls.cursor.copy(controls.target);
@@ -229,9 +254,23 @@
       }
       resetView();
 
+      let fixedCamera = shotMode || captureCamera !== null;
+      if (fixedCamera) controls.enabled = false;
+      if (captureCamera) {
+        const {x,y,z,yaw,pitch} = captureCamera;
+        camera.position.set(x,y,z);
+        camera.rotation.set(pitch,yaw,0,'YXZ');
+        controls.target.copy(camera.position).addScaledVector(camera.getWorldDirection(new THREE.Vector3()),80);
+      }
+
       // Seeded randomness makes the harbour identical on every reload.
       let seed = 1847;
       function random() { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; }
+      // Surface detail has its own stable sequence so paint edits do not reshuffle cargo.
+      function wearSample(index) {
+        const value = Math.sin(index * 127.1 + 17.2) * 43758.5453;
+        return value - Math.floor(value);
+      }
       const anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
       function canvasTexture(width, height, paint, color = true) {
         const c = document.createElement('canvas'); c.width = width; c.height = height;
@@ -324,8 +363,7 @@
       const environmentScene = new THREE.Scene();
       const environmentSky = sky.clone(); environmentScene.add(environmentSky);
       const pmrem = supportsHDR ? new THREE.PMREMGenerator(renderer) : null;
-      let environment = pmrem?.fromScene(environmentScene, .04, .1, 20000);
-      if (environment) scene.environment = environment.texture;
+      let environment;
       scene.environmentIntensity = .65;
       // Reuse PMREM for debounced time-of-day environment updates.
       const sun = new THREE.DirectionalLight(0xfff3d9, 3.1);
@@ -372,7 +410,7 @@
       const waters = {};
       for(const [quality,size] of [['high',safeMode?512:1024],['low',safeMode?256:512]]){
         const sea=new Water(waterGeometry,{textureWidth:size,textureHeight:size,waterNormals,
-          sunDirection,sunColor:0xfff2d8,waterColor:0x10575b,distortionScale:.7,fog:true});
+          sunDirection,sunColor:0xfff2d8,waterColor:0x0b4d53,distortionScale:2.8,fog:true});
         sea.rotation.x=-Math.PI/2;sea.position.y=.02;
         sea.material.uniforms.size.value=1.25;
         sea.material.vertexShader=waveGLSL+sea.material.vertexShader
@@ -380,10 +418,16 @@
           .replace('vec4 mvPosition =  modelViewMatrix * vec4( position, 1.0 );','vec4 mvPosition = viewMatrix * worldPosition;');
         sea.material.fragmentShader=waveGLSL+sea.material.fragmentShader
           .replace('vec3 surfaceNormal = normalize( noise.xzy * vec3( 1.5, 1.0, 1.5 ) );',`vec3 field=seaField(worldPosition.xz,time);
-            vec3 surfaceNormal=normalize(vec3(-field.y,1.0,-field.z)+vec3(noise.x,0.0,noise.y)*0.38);`)
+            vec2 footprint=fwidth(worldPosition.xz);
+            float range=length(eye-worldPosition.xyz);
+            float swellDetail=(1.0-smoothstep(130.0,900.0,range))/(1.0+dot(footprint,footprint)*0.18);
+            float rippleDetail=mix(0.26,0.065,smoothstep(80.0,1100.0,range));
+            vec2 slope=-field.yz*swellDetail+noise.xy*rippleDetail;
+            vec3 surfaceNormal=normalize(vec3(slope.x,1.0,slope.y));`)
           .replace('float rf0 = 0.3;', 'float rf0 = 0.025;')
           .replace('sunColor * diffuseLight * 0.3','waterColor * (0.32 + diffuseLight * 0.5)')
           .replace('sunLight( surfaceNormal, eyeDirection, 100.0, 2.0, 0.5','sunLight( surfaceNormal, eyeDirection, 320.0, 1.1, 0.5')
+          .replace('vec3( 0.1 ) + reflectionSample * 0.9 + reflectionSample * specularLight','reflectionSample * 0.90 + waterColor * 0.10 + specularLight * 0.35')
           .replace('vec3 outgoingLight = albedo;',`float coastal=exp(-abs(worldPosition.x-60.0)*.045)*step(abs(worldPosition.z),310.0);
             vec3 outgoingLight=albedo+waterColor*coastal*.09;`);
         // Fog must be mixed in linear light before the output transform.
@@ -432,16 +476,25 @@
       box(.48,.65,600,edgeMat,59.85,2.95,0);
       box(1.2,.08,600,paintMat,61.2,3.06,0);
       // Instanced concrete coping, lane dashes, crane rails and rubber fenders.
-      const coping=[],dashes=[],fenders=[],grates=[];
+      const coping=[],dashes=[],fenders=[],grates=[],railHardware=[];
       for(let z=-294;z<=294;z+=12)coping.push({p:[63,3.18,z],s:[2.1,.3,11.85]});
       instances(unitBox,new THREE.MeshStandardMaterial({color:0xa7aca2,roughness:.95}),coping);
       for(let z=-289;z<300;z+=12)for(const x of [104,124])dashes.push({p:[x,3.035,z],s:[.2,.02,5]});
+      for(let z=-291;z<300;z+=9)dashes.push({p:[71.8,3.022,z],s:[.1,.002,5.2]});
       instances(unitBox,palePaint,dashes,false);
-      instances(unitBox,new THREE.MeshStandardMaterial({color:0x5b6560,metalness:.7,roughness:.5}),[
-        {p:[75,3.08,0],s:[.22,.1,595]},{p:[96,3.08,0],s:[.22,.1,595]}
-      ]);
-      for(let z=-282;z<300;z+=24){fenders.push({p:[59.3,.85,z],s:[1.2,2.8,1.8]});grates.push({p:[66,3.045,z],s:[.6,.025,1.4]});}
-      instances(unitBox,darkMat,fenders);instances(unitBox,darkMat,grates,false);
+      instances(unitBox,new THREE.MeshStandardMaterial({color:0x696a62,metalness:.78,roughness:.42}),
+        [75,96].map(x=>({p:[x,3.08,0],s:[.20,.10,595]})));
+      for(const x of [75,96]) {
+        railHardware.push({p:[x,3.023,0],s:[.53,.015,595]});
+        for(let z=-295;z<=295;z+=3)railHardware.push({p:[x,3.045,z],s:[.63,.035,.25]});
+      }
+      for(let z=-282;z<300;z+=24){
+        fenders.push({p:[59.3,.85,z],s:[1.2,2.8,1.8]});
+        for(let slot=-3;slot<=3;slot++)grates.push({p:[66,3.041,z+slot*.16],s:[.60,.025,.09]});
+      }
+      const fittingSteel=new THREE.MeshStandardMaterial({color:0x414644,metalness:.22,roughness:.83});
+      instances(unitBox,darkMat,fenders);
+      instances(unitBox,fittingSteel,[...grates,...railHardware],false);
       // Cast steel double-horn bollards, all repeated parts instanced.
       const bollardBases=[],bollardStems=[],bollardHorns=[];
       for(let z=-276;z<300;z+=24){
@@ -449,7 +502,7 @@
         bollardStems.push({p:[65,3.75,z],s:[.4,.9,.4]});
         bollardHorns.push({p:[65,4.16,z],s:[.23,1.65,.23],r:[Math.PI/2,0,0]});
       }
-      const bollardMat=new THREE.MeshStandardMaterial({color:0x45463a,metalness:.65,roughness:.6});
+      const bollardMat=new THREE.MeshStandardMaterial({color:0x3b3c32,metalness:.55,roughness:.63});
       instances(unitBox,bollardMat,bollardBases);
       instances(new THREE.CylinderGeometry(1,1.15,1,12),bollardMat,bollardStems);
       instances(new THREE.CylinderGeometry(1,1,1,12),bollardMat,bollardHorns);
@@ -479,7 +532,7 @@
       const tealSteel=new THREE.MeshStandardMaterial({color:0x215e61,metalness:.4,roughness:.57});
       const portNavigation=new THREE.MeshStandardMaterial({color:0xcd362b,emissive:0xff2318,emissiveIntensity:2,roughness:.3});
       const starboardNavigation=new THREE.MeshStandardMaterial({color:0x259e72,emissive:0x1dff92,emissiveIntensity:2,roughness:.3});
-      const glass=new THREE.MeshStandardMaterial({color:0x12333e,metalness:.65,roughness:.18});
+      const glass=new THREE.MeshStandardMaterial({color:0x102a36,metalness:.36,roughness:.25});
       const shipBox=(w,h,d,mat,x,y,z)=>box(w,h,d,mat,x,y,z,ship);
       const shipInstances=(geo,mat,ts,cast=true)=>instances(geo,mat,ts,cast,ship);
       const outline=new THREE.Shape();
@@ -501,18 +554,37 @@
         const mesh=new THREE.Mesh(g,mat);mesh.castShadow=mesh.receiveShadow=true;ship.add(mesh);
       }
       const hullPatina=canvasTexture(2048,256,(ctx,w,h)=>{
-        ctx.fillStyle='#b3b9b7';ctx.fillRect(0,0,w,h);
-        ctx.strokeStyle='#27302a35';ctx.lineWidth=1;
-        for(let x=0;x<w;x+=96){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,h);ctx.stroke();}
-        for(let y=0;y<h;y+=36){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke();}
+        ctx.fillStyle='#c5ccce';ctx.fillRect(0,0,w,h);
+        // Offset steel plate courses, softened welds and variation from repainting.
+        for(let row=0;row<7;row++) {
+          for(let x=-(row%2)*56;x<w;x+=112){
+            const y=row*37;
+            ctx.fillStyle=wearSample(x+row*199)>.45?'#53646c18':'#f3e9d127';
+            ctx.fillRect(x+1,y+1,110,35);
+            ctx.fillStyle='#28384047';ctx.fillRect(x,y,1.5,37);ctx.fillRect(x,y+36,112,1);
+            ctx.fillStyle='#e5eeee40';ctx.fillRect(x+1.5,y,1,37);
+          }
+        }
+        const tideStain=ctx.createLinearGradient(0,111,0,191);
+        tideStain.addColorStop(0,'#78574400');
+        tideStain.addColorStop(.73,'#78574442');
+        tideStain.addColorStop(1,'#323f4059');
+        ctx.fillStyle=tideStain;ctx.fillRect(0,111,w,80);
         for(let i=0;i<180;i++){
-          const x=random()*w,y=random()*h;const g=ctx.createLinearGradient(x,y,x,y+70);
-          g.addColorStop(0,'#65412760');g.addColorStop(1,'#65412700');ctx.fillStyle=g;ctx.fillRect(x,y,1+random()*3,70);
+          const x=random()*w,y=random()*h;
+          const width=1+random()*3,length=20+wearSample(i)*62;
+          const g=ctx.createLinearGradient(x,y,x,y+length);
+          g.addColorStop(0,i%3?'#7f51338c':'#ecede24a');
+          g.addColorStop(1,'#65412700');
+          ctx.fillStyle=g;ctx.fillRect(x,y,width,length);
         }
       });
-      steel.map=hullPatina;
-      hullBand(-7,-2,.65,.96,redSteel);hullBand(-2,1.5,.96,1,redSteel);
-      hullBand(1.5,12.4,1,1.015,steel);
+      const hullPaint=new THREE.MeshStandardMaterial({
+        color:0x323b41,map:hullPatina,bumpMap:hullPatina,bumpScale:.045,metalness:.22,roughness:.72
+      });
+      const bootTopPaint=new THREE.MeshStandardMaterial({color:0x8b3e31,map:hullPatina,roughness:.9});
+      hullBand(-7,-2,.65,.96,redSteel);hullBand(-2,1.5,.96,1,bootTopPaint);
+      hullBand(1.5,12.4,1,1.015,hullPaint);
       const deckP=[0,12.4,0],deckIdx=[];
       perimeter.forEach(v=>deckP.push(v.x*1.015,12.4+sheer(v.y),v.y));
       for(let i=0;i<perimeter.length;i++)deckIdx.push(0,(i+1)%perimeter.length+1,i+1);
@@ -556,11 +628,16 @@
         for(let x=0;x<768;x+=16){ctx.fillStyle='#00000013';ctx.fillRect(x,256,4,256);ctx.fillStyle='#ffffff0c';ctx.fillRect(x+4,256,2,256);}
         ctx.strokeStyle='#1f2b2945';ctx.lineWidth=6;ctx.strokeRect(4,260,760,248);
         // End doors: two leaves, seals, four zinc lock rods, hinges and warning placard.
+        const doorShade=ctx.createLinearGradient(0,6,0,250);
+        doorShade.addColorStop(0,'#f2e9cd30');doorShade.addColorStop(.5,'#f2e9cd00');
+        doorShade.addColorStop(1,'#241d1870');
+        ctx.fillStyle=doorShade;ctx.fillRect(775,7,242,241);
         ctx.strokeStyle='#14252399';ctx.lineWidth=5;ctx.strokeRect(774,6,244,244);
         ctx.fillStyle='#10212290';ctx.fillRect(893,8,5,238);
         for(const x of [800,843,943,986]){
           ctx.fillStyle='#17272380';ctx.fillRect(x-2,14,7,227);
           ctx.fillStyle='#c2c4b5';ctx.fillRect(x,13,3,228);
+          ctx.fillStyle='#faf2d78c';ctx.fillRect(x,13,1,228);
           for(const y of [27,114,222]){ctx.fillStyle='#c3c4b6';ctx.fillRect(x-5,y,13,5);}
           ctx.fillStyle='#aaa998';ctx.fillRect(x-5,183,18,5);
         }
@@ -784,14 +861,21 @@
       ],false);
 
       // Phase 3 — terminal infrastructure. Repeated steelwork shares instanced batches.
-      const cranePaint=new THREE.MeshStandardMaterial({color:0x276567,metalness:.32,roughness:.52});
+      const cranePaint=new THREE.MeshStandardMaterial({color:0x23686a,metalness:.23,roughness:.62});
       const orange=new THREE.MeshStandardMaterial({color:0xd8a139,metalness:.35,roughness:.65});
-      const craneSteel=[],craneBraces=[],craneWheels=[],craneCables=[];
+      const craneSteel=[],craneBraces=[],craneWheels=[],craneCables=[],bogieDetails=[];
       const craneStations=[-88.2,-37,1.4,52.6,103.8];
       for(const z of craneStations){
         // Two rail bogies per portal; a clear truck lane beneath the gantry.
         for(const x of [75,96])for(const dz of [-9,9]){
           craneSteel.push({p:[x,4.7,z+dz],s:[3,2.4,7]});
+          bogieDetails.push({p:[x,3.62,z+dz],s:[3.05,.28,6.4]});
+          for(const side of [-1,1]) {
+            bogieDetails.push({p:[x+side*1.505,4.36,z+dz],s:[.075,.83,2.3]});
+            for(const panelEnd of [-1,1])bogieDetails.push({
+              p:[x+side*1.545,4.43,z+dz+panelEnd*1.0],s:[.09,.11,.13]
+            });
+          }
           craneBraces.push(rod([x,5,z+dz],[x+(x===75?2:-2),53,z+dz*.92],.75));
           for(const d of [-2,2])craneWheels.push({p:[x,3.9,z+dz+d],s:[.75,2,.75],r:[0,0,Math.PI/2]});
         }
@@ -814,7 +898,8 @@
       }
       instances(unitBox,cranePaint,craneSteel);instances(cylinders,cranePaint,craneBraces);
       instances(cylinders,darkMat,craneWheels);
-      instances(cylinders,steel,craneCables,false);
+      instances(unitBox,fittingSteel,bogieDetails,false);
+      instances(cylinders,darkMat,craneCables,false);
 
       const yardManifest=lines.map(()=>[]);let yardContainerCount=0;
       for(const x of [157,180,203])for(let bay=0;bay<18;bay++)for(let row=0;row<5;row++){
@@ -907,7 +992,20 @@
 
       const breakwaterRocks=[];
       for(let z=-450;z<=190;z+=8)for(let row=-1;row<=1;row++)breakwaterRocks.push({p:[-220+row*5+random()*3,-.4+random()*1.6,z+random()*4],s:[4+random()*3,3+random()*2,5+random()*3],r:[random(),random(),random()]});
-      instances(new THREE.DodecahedronGeometry(1,0),new THREE.MeshStandardMaterial({color:0x757e77,roughness:1}),breakwaterRocks);
+      const riprap = new THREE.DodecahedronGeometry(1,0);
+      const corners = riprap.attributes.position;
+      for(let i=0;i<corners.count;i++){
+        const x=corners.getX(i),y=corners.getY(i),z=corners.getZ(i);
+        const scale=1+Math.sin(x*9+y*5+z*7)*.13;
+        corners.setXYZ(i,x*scale,y*scale,z*scale);
+      }
+      riprap.computeVertexNormals();
+      const rockBatch=instances(riprap,new THREE.MeshStandardMaterial({roughness:.98}),breakwaterRocks);
+      const wetStone=new THREE.Color(0x445655),dryStone=new THREE.Color(0x878779),stoneTint=new THREE.Color();
+      breakwaterRocks.forEach((rock,index)=>{
+        const variation=wearSample(index)*.6+THREE.MathUtils.clamp(rock.p[1],0,1)*.4;
+        rockBatch.setColorAt(index,stoneTint.copy(wetStone).lerp(dryStone,variation));
+      });
       box(8,3,650,buildingWall,-220,.2,-130);
       const lighthouse=new THREE.Group();lighthouse.position.set(-220,2,196);scene.add(lighthouse);
       for(let i=0;i<5;i++){
@@ -1210,13 +1308,30 @@
         });
       }
       let simulationTime=0,lastShadowUpdate=-1,physicsAccumulator=0,physicsSteps=0;
+      const captureTime = readNumber(query.get('t'),0,cycleDuration);
+      const fixedTime = captureTime !== null || shotMode;
+      function advancePhysics() {
+        physicsSteps++;
+        simulationTime = physicsSteps * fixedStep;
+        updateLoading(simulationTime,fixedStep);
+        stepBoats(simulationTime,fixedStep);
+      }
+      function syncSimulationVisuals() {
+        updateWakes(simulationTime);
+        updateMoorings(simulationTime);
+        lighthouseBeam.rotation.y=simulationTime*.24;
+        if(simulationTime-lastShadowUpdate>(quality==='high'?.2:.6)){
+          renderer.shadowMap.needsUpdate=true;
+          lastShadowUpdate=simulationTime;
+        }
+      }
       function updateSimulation(dt){
         physicsAccumulator+=Math.min(dt,.25);
         while(physicsAccumulator>=fixedStep){
-          simulationTime+=fixedStep;updateLoading(simulationTime,fixedStep);stepBoats(simulationTime,fixedStep);physicsAccumulator-=fixedStep;physicsSteps++;
+          advancePhysics();
+          physicsAccumulator-=fixedStep;
         }
-        updateWakes(simulationTime);updateMoorings(simulationTime);lighthouseBeam.rotation.y=simulationTime*.24;
-        if(simulationTime-lastShadowUpdate>(quality==='high'?.2:.6)){renderer.shadowMap.needsUpdate=true;lastShadowUpdate=simulationTime;}
+        syncSimulationVisuals();
       }
 
       // WebGL 2 does not guarantee that half-float framebuffers are renderable.
@@ -1264,7 +1379,9 @@
       const hemisphere=scene.children.find(o=>o.isHemisphereLight);
       const moonFill=new THREE.DirectionalLight(0x8faed4,0);moonFill.position.set(-300,500,200);scene.add(moonFill);
       sky.material.uniforms.nightBlend={value:0};
+      sky.material.uniforms.horizonHaze={value:scene.fog.color};
       sky.material.fragmentShader=`uniform float nightBlend;
+        uniform vec3 horizonHaze;
         float cloudHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
         float cloudNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);return mix(mix(cloudHash(i),cloudHash(i+vec2(1,0)),f.x),mix(cloudHash(i+vec2(0,1)),cloudHash(i+vec2(1)),f.x),f.y);}
         `+sky.material.fragmentShader;
@@ -1274,8 +1391,14 @@
         float wisps=cloudNoise(cp)*.6+cloudNoise(cp*2.7)*.27+cloudNoise(cp*6.1)*.13;
         float cloud=smoothstep(.54,.78,wisps)*smoothstep(.02,.25,skyDir.y)*.24;
         gl_FragColor.rgb=mix(gl_FragColor.rgb,vec3(1.15,1.2,1.2),cloud);
-        float horizon = pow(1.0-max(normalize(vWorldPosition).y,0.0),3.0);
+        float elevation=max(direction.y,0.0);
+        float horizon = pow(1.0-elevation,3.0);
+        float blueLight=smoothstep(.04,.4,elevation)*smoothstep(.04,.48,vSunDirection.y);
+        gl_FragColor.rgb*=mix(vec3(1.0),vec3(.63,.84,1.03),blueLight);
         gl_FragColor.rgb=mix(gl_FragColor.rgb,vec3(.003,.006,.016)+vec3(.009,.013,.024)*horizon,nightBlend);
+        // The far sea fades to this same linear fog colour. Keep the solar disk visible.
+        float marineLayer=1.0-smoothstep(.012,.145,elevation);
+        gl_FragColor.rgb=mix(gl_FragColor.rgb,horizonHaze,marineLayer*(1.0-sundisk));
         #include <tonemapping_fragment>`);
       sky.material.needsUpdate=true;
       const starPositions=[];
@@ -1315,11 +1438,12 @@
       });
       lighthouseBeam.add(new THREE.Mesh(beamGeometry,beamMaterial));
       const beacon=new THREE.SpotLight(0xffe9b0,0,270,.10,.6,1.5);beacon.position.set(0,0,0);beacon.target.position.set(0,-9,230);lighthouseBeam.add(beacon,beacon.target);
-      const dayFog=new THREE.Color(0xb6cdd0),twilightFog=new THREE.Color(0xbc8c83),nightFog=new THREE.Color(0x101e33);
+      const dayFog=new THREE.Color(0xb8ced3),twilightFog=new THREE.Color(0xbe9385),nightFog=new THREE.Color(0x101e33);
       const warmSun=new THREE.Color(0xff9c53),whiteSun=new THREE.Color(0xfff3d9);
       function refreshEnvironment(){
         const next=pmrem.fromScene(environmentScene,.04,.1,20000);
-        const previous=environment;environment=next;scene.environment=next.texture;previous.dispose();
+        environment?.dispose();
+        environment=next;scene.environment=next.texture;
         reflectionRevision++;
       }
       function updateNightLights(){
@@ -1327,7 +1451,7 @@
         beacon.intensity=nightAmount*3200;beamMaterial.uniforms.strength.value=nightAmount;
         lighthouseBeam.visible=nightAmount>.01;
       }
-      function setTimeOfDay(hour,save=true){
+      function setTimeOfDay(hour,save=true,immediate=false){
         timeOfDay=THREE.MathUtils.clamp(Number(hour),5,23);
         const altitude=Math.sin((timeOfDay-6)/12*Math.PI)*1.05;
         const daylight=THREE.MathUtils.smoothstep(altitude,-.12,.23);
@@ -1357,7 +1481,7 @@
         for(const sea of Object.values(waters)){
           sea.material.uniforms.sunDirection.value.copy(sunDirection);
           sea.material.uniforms.sunColor.value.copy(sun.color).multiplyScalar(daylight);
-          sea.material.uniforms.waterColor.value.set(0x10575b).lerp(new THREE.Color(0x06101e),nightAmount);
+          sea.material.uniforms.waterColor.value.set(0x0b4d53).lerp(new THREE.Color(0x06101e),nightAmount);
         }
         updateNightLights();renderer.shadowMap.needsUpdate=true;
         reflectionRevision++;
@@ -1369,14 +1493,15 @@
         document.querySelector('.weather').textContent=label+' / SWELL 0.2 M';
         if (pmrem) {
           clearTimeout(environmentTimer);
-          environmentTimer=setTimeout(refreshEnvironment,300);
+          if (immediate) refreshEnvironment();
+          else environmentTimer=setTimeout(refreshEnvironment,300);
         }
         if(save)try{localStorage.setItem('aurora-time',timeOfDay);}catch{}
       }
       document.querySelector('#time').addEventListener('input',event=>setTimeOfDay(event.target.value));
       document.querySelectorAll('[data-hour]').forEach(button=>button.addEventListener('click',()=>setTimeOfDay(button.dataset.hour)));
       let savedTime=12;try{const value=localStorage.getItem('aurora-time');if(value!==null&&Number.isFinite(Number(value)))savedTime=Number(value);}catch{}
-      setTimeOfDay(savedTime,false);
+      setTimeOfDay(captureHour ?? (shotMode ? 12 : savedTime), false, true);
 
       qualitySelect.addEventListener('change',()=>{setQuality(qualitySelect.value,true);updateNightLights();});
       // Phase 6 — cameras, accessible input and entirely synthesized harbour audio.
@@ -1395,13 +1520,15 @@
         tour: 'A three-minute harbour tour · Select another camera to take control'
       };
       function updateCameraHint() {
-        cameraHelp.textContent = cameraHints[cameraMode];
-        canvas.setAttribute('aria-label', 'Interactive 3D Halvard harbour. ' + cameraHints[cameraMode]);
+        const hint = fixedCamera ? 'Fixed camera · Reset view to explore' : cameraHints[cameraMode];
+        cameraHelp.textContent = hint;
+        canvas.setAttribute('aria-label', 'Interactive 3D Halvard harbour. ' + hint);
       }
       updateCameraHint();
       function showNotice(message){const el=document.querySelector('#status');el.textContent=message;el.style.display='block';clearTimeout(showNotice.timer);showNotice.timer=setTimeout(()=>el.style.display='none',5000);}
       function setCameraMode(mode){
         if(!['orbit','drone','walk','tour'].includes(mode))return;
+        fixedCamera=shotMode;
         pressed.clear();lookPointer=null;if(document.pointerLockElement===canvas)document.exitPointerLock();
         if(controls.enabled){controls.enableDamping=false;controls.update();controls.enableDamping=true;}
         cameraVelocity.set(0,0,0);cameraMode=mode;cameraSelect.value=mode;controls.enabled=mode==='orbit';
@@ -1517,7 +1644,7 @@
         }
         const button=document.querySelector('#sound');button.textContent=muted?'Sound off':'Sound on';button.setAttribute('aria-pressed',String(!muted));button.setAttribute('aria-label',muted?'Enable ambient sound':'Mute ambient sound');
       }
-      document.querySelector('#sound').addEventListener('click',()=>setMuted(!sound.muted).catch(()=>{sound.muted=true;showNotice('Audio could not start. Try the sound button again in a supported browser.');}));
+      if (!shotMode) document.querySelector('#sound').addEventListener('click',()=>setMuted(!sound.muted).catch(()=>{sound.muted=true;showNotice('Audio could not start. Try the sound button again in a supported browser.');}));
       document.addEventListener('visibilitychange',()=>{
         pressed.clear();lookPointer=null;
         if(sound.context){if(document.hidden)sound.context.suspend();else if(!sound.muted)sound.context.resume().catch(()=>{});}
@@ -1546,7 +1673,10 @@
         catch{const s=document.querySelector('#status');s.textContent='Fullscreen is unavailable in this browser view.';s.style.display='block';setTimeout(()=>s.style.display='none',4000);}
       });
       document.addEventListener('fullscreenchange',()=>document.querySelector('#fullscreen').setAttribute('aria-label',document.fullscreenElement?'Exit fullscreen':'Enter fullscreen'));
-      window.addEventListener('resize',resize);
+      window.addEventListener('resize',()=>{
+        resize();
+        if(shotMode && document.body.dataset.ready==='true') renderFrame();
+      });
       canvas.addEventListener('webglcontextlost',event=>{
         event.preventDefault();
         renderer.setAnimationLoop(null);
@@ -1570,23 +1700,26 @@
       function renderNextFrame(){
         const elapsed=clock.getDelta(),dt=Math.min(elapsed,.1);
         if(elapsed>0){frameAverage=frameAverage*.95+elapsed*.05;metrics.fps=Math.round(1/frameAverage);}
-        if(document.hidden)return;
-        updateSimulation(dt);
+        if(document.hidden&&!shotMode)return;
+        if(!fixedTime)updateSimulation(dt);
         water.material.uniforms.time.value=simulationTime;
-        updateCamera(dt);
+        if(!fixedCamera)updateCamera(dt);
         // Keep the camera above sea level and above the quay when zooming close.
         const overQuay=camera.position.x>59&&camera.position.x<241&&Math.abs(camera.position.z)<301;
-        if(cameraMode==='orbit')camera.position.y=Math.max(camera.position.y,overQuay?5:1.8);
+        if(!fixedCamera&&cameraMode==='orbit')camera.position.y=Math.max(camera.position.y,overQuay?5:1.8);
         updateContainerDetail(quality==='high');
         renderer.info.reset();
         composer.render();
         frameCount++;metrics.frames=frameCount;metrics.quality=quality;
         metrics.drawCalls=renderer.info.render.calls;metrics.triangles=renderer.info.render.triangles;
-        if(frameCount===2){loading.classList.add('hidden');document.body.dataset.ready='true';}
+        if(frameCount===(shotMode?1:2)){loading.classList.add('hidden');document.body.dataset.ready='true';}
       }
-      // Give moving objects valid transforms before the first rendered frame.
-      updateSimulation(fixedStep);
-      renderer.setAnimationLoop(renderFrame);
+      // Replay exact physics ticks and upload the wake and mooring geometry once.
+      const initialSteps = Math.max(1,Math.round((captureTime ?? 0)/fixedStep));
+      while(physicsSteps<initialSteps)advancePhysics();
+      syncSimulationVisuals();
+      if(shotMode)renderFrame();
+      else renderer.setAnimationLoop(renderFrame);
     } catch(error) { fail(error, startupStage); }
   </script>
 </body>
