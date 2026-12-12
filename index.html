@@ -142,7 +142,9 @@
     const compatibilityRequested = query.has('safe');
     const safeMode = mobileDevice || compatibilityRequested;
     const qualityKey = mobileDevice ? 'aurora-mobile-quality' : 'aurora-quality';
-    function fail(error, stage) {
+    const gpuReport=window.harbourGPU={compatibility:compatibilityRequested,attempts:[]};
+    function fail(error, stage=startupStage) {
+      gpuReport.stage=stage;gpuReport.error=String(error?.message||error);
       console.error(error);
       delete document.body.dataset.ready;
       loading.classList.remove('hidden');
@@ -154,9 +156,11 @@
       }
       loadingMessage.textContent = stage === 'download'
         ? 'The 3D engine could not download. Check your connection and retry.'
-        : String(error?.message || error);
+        : stage+' — '+gpuReport.error;
+      loadingMessage.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;max-height:42dvh;overflow:auto';
+      loadingMessage.title=JSON.stringify(gpuReport);
       if(!document.querySelector('#retry-harbour')){
-        const retry=document.createElement('button');retry.id='retry-harbour';retry.textContent='Retry in compatibility mode';
+        const retry=document.createElement('button');retry.id='retry-harbour';retry.textContent=compatibilityRequested?'Retry lightweight renderer':'Retry in compatibility mode';
         retry.onclick=()=>{
           const url = new URL(location.href);
           url.searchParams.set('safe','1');
@@ -188,16 +192,38 @@
       const [THREE, { OrbitControls }, { Water }, { Sky }, { EffectComposer }, { RenderPass }, { UnrealBloomPass }, { OutputPass }, { ShaderPass }, { FXAAShader }] = await loadEngine();
       startupStage = 'render';
       const canvas = document.querySelector('#scene');
-      const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: safeMode ? 'default' : 'high-performance' });
-      if (!gl) throw new Error('WebGL 2 is unavailable. Open the harbour in a browser with hardware acceleration enabled.');
+      startupStage='Graphics context';
+      canvas.width=canvas.height=1;
+      let gl,reason;
+      canvas.addEventListener('webglcontextcreationerror',e=>{reason=e.statusMessage;});
+      const options=[{antialias:false,alpha:false,powerPreference:safeMode?'default':'high-performance'}, {}, {powerPreference:'low-power',depth:true,stencil:false,antialias:false}];
+      if(compatibilityRequested)options.reverse();
+      for(const attributes of options){
+        reason='';
+        try{gl=canvas.getContext('webgl2',attributes);}catch(e){reason=e.message;}
+        gpuReport.attempts.push({attributes,result:gl?'created':reason||'browser returned null'});
+        if(gl)break;
+        await new Promise(resolve=>setTimeout(resolve,150));
+      }
+      if(!gl)throw Error('Chrome could not allocate a WebGL 2 context. '+[...new Set(gpuReport.attempts.map(a=>a.result))].join(' / '));
+      startupStage='Three.js renderer';
       const renderer = new THREE.WebGLRenderer({ canvas, context: gl });
+      let shaderFailure;
+      renderer.debug.onShaderError=(ctx,program,vs,fs)=>{
+        shaderFailure=[ctx.getProgramInfoLog(program),ctx.getShaderInfoLog(vs),ctx.getShaderInfoLog(fs)].filter(Boolean).join('\n')||'Program link failed without a driver log';
+      };
+      const maxSide=Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
+      Object.assign(gpuReport,{maxSide,attributes:gl.getContextAttributes(),version:gl.getParameter(gl.VERSION)});
+      startupStage='GPU capabilities';
       const supportsHDR = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float');
       const canSampleHDR = supportsHDR && !safeMode &&
         gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES)?.includes(2);
+      Object.assign(gpuReport,{supportsHDR,canSampleHDR});
+      startupStage='Scene and texture generation';
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 0.85;
-      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.enabled = !compatibilityRequested;
       renderer.info.autoReset = false;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       // Static phase: render the shadow atlas once; future moving cranes will invalidate it.
@@ -272,7 +298,13 @@
       function canvasTexture(width, height, paint, color = true) {
         const c = document.createElement('canvas'); c.width = width; c.height = height;
         const ctx = c.getContext('2d'); paint(ctx, width, height);
-        const texture = new THREE.CanvasTexture(c);
+        let source=c;
+        if(compatibilityRequested&&Math.max(width,height)>512){
+          source=document.createElement('canvas');source.width=width/2;source.height=height/2;
+          source.getContext('2d').drawImage(c,0,0,source.width,source.height);
+          c.width=c.height=1;
+        }
+        const texture = new THREE.CanvasTexture(source);
         if (color) texture.colorSpace = THREE.SRGBColorSpace;
         texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
         texture.anisotropy = anisotropy;
@@ -356,7 +388,7 @@
       sky.material.uniforms.mieCoefficient.value=.006;
       sky.material.uniforms.mieDirectionalG.value=.82;
       sky.material.uniforms.sunPosition.value.copy(sunDirection);
-      scene.add(sky);
+      if(!compatibilityRequested)scene.add(sky);else scene.background=scene.fog.color;
       const environmentScene = new THREE.Scene();
       const environmentSky = sky.clone(); environmentScene.add(environmentSky);
       const pmrem = supportsHDR && !safeMode ? new THREE.PMREMGenerator(renderer) : null;
@@ -432,6 +464,11 @@
             vec3 outgoingLight=(albedo+waterColor*vec3(.05,.36,.29)*(channel+coastal))*(1.-.44*contact);`);
         // Fog must be mixed in linear light before the output transform.
         sea.material.fragmentShader=sea.material.fragmentShader.replace('#include <fog_fragment>','').replace('#include <tonemapping_fragment>','#include <fog_fragment>\n#include <tonemapping_fragment>');
+        if(compatibilityRequested){
+          sea.onBeforeRender=()=>{};
+          sea.material=new THREE.MeshPhongMaterial({color:0x227786,normalMap:waterNormals,normalScale:new THREE.Vector2(.3,.3),shininess:75});
+          waterNormals.repeat.set(300,300);
+        }
         sea.visible=false;sea.frustumCulled=false;scene.add(sea);waters[quality]=sea;
       }
 
@@ -1458,17 +1495,22 @@
       const edgeAA=new ShaderPass(FXAAShader);composer.addPass(edgeAA);
       const qualitySelect=document.querySelector('#quality');
       let quality='high',water=waters.high,reflectionRevision=0;
+      let budgetScale=1,frameWindow=0,windowTime=0,checkGPU=true;
       function resize(){
+        checkGPU=true;
         const limit=quality==='high'?(safeMode?1.5:1.65):1;
-        const ratio=Math.min(devicePixelRatio,limit,Math.sqrt((safeMode?(quality==='high'?1250000:620000):3200000)/(innerWidth*innerHeight)));
+        const ratio=budgetScale*Math.min(devicePixelRatio,limit,maxSide/Math.max(innerWidth,innerHeight),compatibilityRequested?Math.sqrt(340000/(innerWidth*innerHeight)):Infinity,Math.sqrt((safeMode?(quality==='high'?1250000:620000):3200000)/(innerWidth*innerHeight)));
         renderer.setPixelRatio(ratio);renderer.setSize(innerWidth,innerHeight);
-        composer.setPixelRatio(ratio);composer.setSize(innerWidth,innerHeight);
+        if(!compatibilityRequested){composer.setPixelRatio(ratio);composer.setSize(innerWidth,innerHeight);}
+        Object.assign(gpuReport,{width:canvas.width,height:canvas.height,ratio});
         camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();
         edgeAA.uniforms.resolution.value.set(1/(innerWidth*ratio),1/(innerHeight*ratio));
         reflectionRevision++;
       }
       function setQuality(value, save=false){
+        qualitySelect.disabled=compatibilityRequested;
         quality=value;qualitySelect.value=value;
+        if(save)budgetScale=1;
         for(const [key,sea] of Object.entries(waters))sea.visible=key===value;
         water=waters[value];
         if (bloom) bloom.enabled=value==='high';
@@ -1593,6 +1635,7 @@
         poolMaterial.opacity=nightAmount*.45;starMaterial.opacity=nightAmount*.65;foamMat.opacity=THREE.MathUtils.lerp(.2,.62,daylight);
         if (bloom) bloom.strength=THREE.MathUtils.lerp(.13,.28,nightAmount);
         for(const sea of Object.values(waters)){
+          if(compatibilityRequested)continue;
           sea.material.uniforms.sunDirection.value.copy(sunDirection);
           sea.material.uniforms.sunColor.value.copy(sun.color).multiplyScalar(daylight);
           sea.material.uniforms.waterColor.value.set(0x0b4d53).lerp(new THREE.Color(0x06101e),nightAmount);
@@ -1615,6 +1658,7 @@
       document.querySelector('#time').addEventListener('input',event=>setTimeOfDay(event.target.value));
       document.querySelectorAll('[data-hour]').forEach(button=>button.addEventListener('click',()=>setTimeOfDay(button.dataset.hour)));
       let savedTime=12;try{const value=localStorage.getItem('aurora-time');if(value!==null&&Number.isFinite(Number(value)))savedTime=Number(value);}catch{}
+      startupStage='Lighting and environment';
       setTimeOfDay(captureHour ?? (shotMode ? 12 : savedTime), false, true);
 
       qualitySelect.addEventListener('change',()=>{setQuality(qualitySelect.value,true);updateNightLights();});
@@ -1854,13 +1898,13 @@
         event.preventDefault();
         renderer.setAnimationLoop(null);
         clearTimeout(environmentTimer);
-        fail(new Error('The graphics connection was interrupted. Retry in compatibility mode.'));
+        fail(new Error(event.statusMessage||'The browser lost the allocated GPU context.'),'Context loss');
       });
-      canvas.addEventListener('webglcontextrestored',()=>location.reload());
+
       const clock=new THREE.Clock();let frameCount=0;
       const metrics={phase:6,quality,frames:0,drawCalls:0,triangles:0,fps:0};let frameAverage=1/60;
       // Read-only inspection point for browser verification; not a runtime dependency.
-      Object.defineProperty(window,'harbourDiagnostics',{get:()=>({...metrics,paused,camera:camera.position.toArray(),target:controls.target.toArray(),reflectionSize:quality==='high'?(safeMode?512:1024):(safeMode?256:512),safeMode,instancedMeshes:(()=>{let count=0;scene.traverse(x=>{if(x.isInstancedMesh)count++;});return count;})(),containerCount:containerSlots.length,containerBatches:containerBatches.length+containerDetailBatches.length,detailedContainers:containerDetailBatches.reduce((n,m)=>n+m.count,0),containerDetail,shipName:ship.name,quayCranes:craneStations.length,yardContainers:yardContainerCount,simulationTime,physicsSteps,fixedStep,waveHeight:seaHeight(0,0,simulationTime),cameraMode,audioMuted:sound.muted,audioState:sound.context?.state||'not started',audioVoices:sound.voices.size,timeOfDay,nightAmount,activeFloodlights:floodLights.filter(l=>l.intensity>0).length,beaconIntensity:beacon.intensity,windowEmission:glass.emissiveIntensity,craneCycles:craneLoads.map(l=>({state:l.state,owner:l.owner,x:l.x,y:l.y,truck:l.truck.toArray(),sway:l.sway,speed:l.speed,phase:l.phase})),boats:boatRoutes.map(r=>({name:r.boat.name,position:r.boat.position.toArray(),speed:r.speed,roll:r.boat.rotation.z,pitch:r.boat.rotation.x,heading:r.heading,wakeSamples:r.history.length}))})});
+      Object.defineProperty(window,'harbourDiagnostics',{get:()=>({...metrics,paused,camera:camera.position.toArray(),target:controls.target.toArray(),reflectionSize:compatibilityRequested?0:quality==='high'?(safeMode?512:1024):(safeMode?256:512),safeMode,instancedMeshes:(()=>{let count=0;scene.traverse(x=>{if(x.isInstancedMesh)count++;});return count;})(),containerCount:containerSlots.length,containerBatches:containerBatches.length+containerDetailBatches.length,detailedContainers:containerDetailBatches.reduce((n,m)=>n+m.count,0),containerDetail,shipName:ship.name,quayCranes:craneStations.length,yardContainers:yardContainerCount,simulationTime,physicsSteps,fixedStep,waveHeight:seaHeight(0,0,simulationTime),cameraMode,audioMuted:sound.muted,audioState:sound.context?.state||'not started',audioVoices:sound.voices.size,timeOfDay,nightAmount,activeFloodlights:floodLights.filter(l=>l.intensity>0).length,beaconIntensity:beacon.intensity,windowEmission:glass.emissiveIntensity,craneCycles:craneLoads.map(l=>({state:l.state,owner:l.owner,x:l.x,y:l.y,truck:l.truck.toArray(),sway:l.sway,speed:l.speed,phase:l.phase})),boats:boatRoutes.map(r=>({name:r.boat.name,position:r.boat.position.toArray(),speed:r.speed,roll:r.boat.rotation.z,pitch:r.boat.rotation.x,heading:r.heading,wakeSamples:r.history.length}))})});
       function renderFrame(){
         try {
           renderNextFrame();
@@ -1876,14 +1920,33 @@
         if(document.hidden&&!shotMode)return;
         if(!fixedTime&&!paused)updateSimulation(dt);
         if(!shotMode)updateReadout();
-        water.material.uniforms.time.value=simulationTime;
+        if(compatibilityRequested)waterNormals.offset.x=simulationTime*.012;
+        else water.material.uniforms.time.value=simulationTime;
         if(!fixedCamera)updateCamera(dt);
         // Keep the camera above sea level and above the quay when zooming close.
         const overQuay=camera.position.x>59&&camera.position.x<241&&Math.abs(camera.position.z)<301;
         if(!fixedCamera&&cameraMode==='orbit')camera.position.y=Math.max(camera.position.y,overQuay?5:1.8);
         updateContainerDetail(quality==='high');
         renderer.info.reset();
-        composer.render();
+        startupStage='Frame rendering';
+        if(compatibilityRequested)renderer.render(scene,camera);
+        else composer.render();
+        if(shaderFailure)throw Error('Shader compilation or link failure: '+shaderFailure);
+        if(checkGPU||frameCount<2){
+          const code=gl.getError();
+          if(code!==gl.NO_ERROR)throw Error(({1285:'GPU out of memory',1286:'Incomplete framebuffer',37442:'Graphics context lost'})[code]||'WebGL error 0x'+code.toString(16));
+          checkGPU=false;
+        }
+        // Adjust resolution only after sustained load, never during deterministic captures.
+        if(safeMode&&!fixedTime&&elapsed<.5&&frameCount>20){
+          windowTime+=elapsed;
+          if(++frameWindow>=90){
+            const fps=frameWindow/windowTime;
+            const scale=THREE.MathUtils.clamp(budgetScale+(fps<26?-.12:fps>53?.06:0),.64,1);
+            if(scale!==budgetScale){budgetScale=scale;resize();}
+            frameWindow=windowTime=0;
+          }
+        }
         frameCount++;metrics.frames=frameCount;metrics.quality=quality;
         metrics.drawCalls=renderer.info.render.calls;metrics.triangles=renderer.info.render.triangles;
         if(frameCount===(shotMode?1:2)){loading.classList.add('hidden');document.body.dataset.ready='true';}
