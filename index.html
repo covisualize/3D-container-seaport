@@ -11,10 +11,14 @@
     :root {font-family:system-ui,sans-serif;color:white;--amber:#ffca68;--panel:rgba(9,29,38,.93);--top:max(18px,env(safe-area-inset-top));--bottom:max(18px,env(safe-area-inset-bottom));--side:max(22px,env(safe-area-inset-left),env(safe-area-inset-right))}
     *{box-sizing:border-box}
     body{margin:0;overflow:hidden;background:#112b35}
-    #scene,body::after{position:fixed;inset:0;width:100%;height:100%;touch-action:none;outline:none}
+    #viewport,#scene,body::after{position:fixed;inset:0;width:100%;height:100%;touch-action:none;outline:none}
     body::after{content:"";pointer-events:none;background:linear-gradient(#03152396,transparent 22%,transparent 74%,#03152399);z-index:1}
     .shot::after,.shot header,.shot footer,.shot #touch-move,.shot #status,.shot #loading:not(.failed){display:none}
-    .shot #scene{pointer-events:none}
+    .shot #viewport,#scene{pointer-events:none}
+    #render-details{font-size:12px;line-height:1.5;color:#c5dce2}
+    #render-details summary{cursor:pointer;min-height:38px;padding-top:10px}
+    #render-details p{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 10px}
+    .preferences select{padding:0 6px}
     header,footer,#touch-move,#status,#loading{position:fixed;z-index:2}
     header,footer{left:var(--side);right:var(--side);display:flex;align-items:center;gap:12px;pointer-events:none}
     header{top:var(--top)}
@@ -79,7 +83,7 @@
   </script>
 </head>
 <body>
-  <canvas id="scene" tabindex="0" aria-label="Interactive 3D Halvard harbour. Drag to orbit, scroll to zoom, right-drag to pan. Arrow keys pan when focused."></canvas>
+  <div id="viewport" tabindex="0" aria-label="Interactive 3D Halvard harbour. Drag to orbit, scroll to zoom, right-drag to pan. Arrow keys pan when focused."><canvas id="scene"></canvas></div>
   <header class="masthead">
     <div class="mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 22h20l-5 5H11zM11 7v12m10-12v12M8 11h16M16 4v18"/></svg></div>
     <div><div class="eyebrow">Halvard · North Terminal</div><h1>Aurora Strait</h1></div>
@@ -93,6 +97,8 @@
     <div class="time-presets"><button data-hour="6">Dawn</button><button data-hour="12">Midday</button><button data-hour="18">Sunset</button><button data-hour="22">Night</button></div>
     <div class="preferences">Quality<select id="quality" aria-label="Render quality"><option value="high">High</option><option value="low">Low</option></select>
     <button id="reset">Reset view</button><button id="fullscreen" aria-label="Enter fullscreen">⛶</button></div>
+    <div class="preferences"><label for="renderer">Renderer</label><select id="renderer"><option value="auto">Automatic</option><option value="lite">Light WebGL</option><option value="cpu">Software 3D</option></select></div>
+    <details id="render-details" hidden><summary>About software mode</summary><p></p></details>
     </section>
   </header>
   <div id="status" role="status" aria-live="polite"></div>
@@ -109,7 +115,7 @@
     <button data-move="KeyW" aria-label="Move forward">↑</button><button data-move="KeyA" aria-label="Move left">←</button><button data-move="KeyS" aria-label="Move backward">↓</button><button data-move="KeyD" aria-label="Move right">→</button><button data-move="KeyQ" data-vertical aria-label="Fly down">−</button><button data-move="KeyE" data-vertical aria-label="Fly up">+</button>
   </div>
   <div id="loading" role="status"><div class="eyebrow">Halvard / North Terminal</div><h2>Opening the strait.</h2><p id="loading-message">Preparing the harbour and its cargo…</p></div>
-  <noscript>This harbour needs JavaScript and a browser with WebGL 2 support.</noscript>
+  <noscript>This harbour needs JavaScript.</noscript>
   <script type="module">
     // A single-file scene. Every texture and piece of geometry is generated here.
     // Coordinates are metres: +Y up; quay runs along Z, water is west (-X).
@@ -140,9 +146,64 @@
     const touchInput = matchMedia('(pointer:coarse)').matches;
     const mobileDevice = touchInput || innerWidth < 650;
     const compatibilityRequested = query.has('safe');
-    const safeMode = mobileDevice || compatibilityRequested;
-    const qualityKey = mobileDevice ? 'aurora-mobile-quality' : 'aurora-quality';
+    const cpuRequested = query.get('renderer') === 'cpu';
+    let software = cpuRequested, safeMode = mobileDevice || compatibilityRequested || software;
     const gpuReport=window.harbourGPU={compatibility:compatibilityRequested,attempts:[]};
+    const rendererSelect=document.querySelector('#renderer');
+    const viewport=document.querySelector('#viewport');
+    let canvas=document.querySelector('#scene');
+    let startupStage='Graphics context',gl=null,renderer=null,shaderFailure='';
+    function displayMode(){
+      gpuReport.renderer=software?'software':compatibilityRequested?'webgl2-lite':'webgl2';
+      document.body.dataset.renderer=gpuReport.renderer;
+      rendererSelect.value=software?'cpu':compatibilityRequested?'lite':'auto';
+      const details=document.querySelector('#render-details');
+      details.hidden=!software;
+      details.querySelector('p').textContent=software
+        ? 'The harbour is drawn on the CPU. Cameras and simulation stay active. Lighting and water are simplified.'+
+          (gpuReport.error?'\n\n'+gpuReport.stage+' — '+gpuReport.error:'')
+        : '';
+    }
+    function selectMode(value){
+      const url=new URL(location.href);
+      for(const key of ['safe','renderer','retry'])url.searchParams.delete(key);
+      if(value==='cpu')url.searchParams.set('renderer','cpu');
+      if(value==='lite')url.searchParams.set('safe','1');
+      location.replace(url.href);
+    }
+    rendererSelect.onchange=()=>selectMode(rendererSelect.value);
+    // The input surface stays mounted so a context loss needn't reset the camera or touch controls.
+    function switchToCPU(stage,error){
+      if(software)return;
+      software=safeMode=true;
+      gpuReport.stage=stage;gpuReport.error=String(error?.message||error);
+      console.warn('Halvard switched to software rendering',stage,gpuReport.error);
+      loadingMessage.textContent='Opening the harbour in software mode…';
+      const next=canvas.cloneNode(false);
+      next.width=next.height=1;
+      canvas.replaceWith(next);canvas=next;
+      try{renderer?.dispose();}catch{}
+      renderer=gl=null;
+      displayMode();
+    }
+    async function requestGraphics(){
+      if(cpuRequested)return;
+      canvas.width=canvas.height=1;
+      let reason='';
+      canvas.addEventListener('webglcontextcreationerror',e=>{reason=e.statusMessage||reason;});
+      const options=[{antialias:false,alpha:false,powerPreference:safeMode?'default':'high-performance'}, {}, {powerPreference:'low-power',depth:true,stencil:false,antialias:false}];
+      if(compatibilityRequested)options.reverse();
+      for(const attributes of options){
+        reason='';
+        try{gl=canvas.getContext('webgl2',attributes);}catch(e){reason=e.message;}
+        gpuReport.attempts.push({attributes,result:gl?'created':reason||'browser returned null'});
+        if(gl)return;
+        // A browser block applies to the entire page, regardless of context attributes.
+        if(/blocked|context lost|context loss|disabled|denied/i.test(reason))break;
+        if(attributes!==options.at(-1))await new Promise(resolve=>setTimeout(resolve,150));
+      }
+      switchToCPU(startupStage,[...new Set(gpuReport.attempts.map(a=>a.result))].join(' / '));
+    }
     function fail(error, stage=startupStage) {
       gpuReport.stage=stage;gpuReport.error=String(error?.message||error);
       console.error(error);
@@ -160,10 +221,10 @@
       loadingMessage.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;max-height:42dvh;overflow:auto';
       loadingMessage.title=JSON.stringify(gpuReport);
       if(!document.querySelector('#retry-harbour')){
-        const retry=document.createElement('button');retry.id='retry-harbour';retry.textContent=compatibilityRequested?'Retry lightweight renderer':'Retry in compatibility mode';
+        const retry=document.createElement('button');retry.id='retry-harbour';retry.textContent=software||stage==='download'?'Reload harbour':'Open without WebGL';
         retry.onclick=()=>{
           const url = new URL(location.href);
-          url.searchParams.set('safe','1');
+          if(stage!=='download')url.searchParams.set('renderer','cpu');
           url.searchParams.set('retry',Date.now());
           if(stage === 'download') url.searchParams.delete('cdn');
           location.replace(url.href);
@@ -174,10 +235,11 @@
     async function loadEngine() {
       const modules = Promise.all([
         import('three'), import('three/addons/controls/OrbitControls.js'),
-        import('three/addons/objects/Water.js'), import('three/addons/objects/Sky.js'),
+        software?{}:Promise.all([import('three/addons/objects/Water.js'), import('three/addons/objects/Sky.js'),
         import('three/addons/postprocessing/EffectComposer.js'), import('three/addons/postprocessing/RenderPass.js'),
         import('three/addons/postprocessing/UnrealBloomPass.js'), import('three/addons/postprocessing/OutputPass.js'),
-        import('three/addons/postprocessing/ShaderPass.js'), import('three/addons/shaders/FXAAShader.js')
+        import('three/addons/postprocessing/ShaderPass.js'), import('three/addons/shaders/FXAAShader.js')])
+          .then(addons=>Object.assign({},...addons))
       ]);
       let timer;
       const deadline = new Promise((_, reject) => {
@@ -187,52 +249,40 @@
       finally { clearTimeout(timer); }
     }
 
-    let startupStage = 'download';
     try {
-      const [THREE, { OrbitControls }, { Water }, { Sky }, { EffectComposer }, { RenderPass }, { UnrealBloomPass }, { OutputPass }, { ShaderPass }, { FXAAShader }] = await loadEngine();
-      startupStage = 'render';
-      const canvas = document.querySelector('#scene');
-      startupStage='Graphics context';
-      canvas.width=canvas.height=1;
-      let gl,reason;
-      canvas.addEventListener('webglcontextcreationerror',e=>{reason=e.statusMessage;});
-      const options=[{antialias:false,alpha:false,powerPreference:safeMode?'default':'high-performance'}, {}, {powerPreference:'low-power',depth:true,stencil:false,antialias:false}];
-      if(compatibilityRequested)options.reverse();
-      for(const attributes of options){
-        reason='';
-        try{gl=canvas.getContext('webgl2',attributes);}catch(e){reason=e.message;}
-        gpuReport.attempts.push({attributes,result:gl?'created':reason||'browser returned null'});
-        if(gl)break;
-        await new Promise(resolve=>setTimeout(resolve,150));
-      }
-      if(!gl)throw Error('Chrome could not allocate a WebGL 2 context. '+[...new Set(gpuReport.attempts.map(a=>a.result))].join(' / '));
-      startupStage='Three.js renderer';
-      const renderer = new THREE.WebGLRenderer({ canvas, context: gl });
-      let shaderFailure;
-      renderer.debug.onShaderError=(ctx,program,vs,fs)=>{
-        shaderFailure=[ctx.getProgramInfoLog(program),ctx.getShaderInfoLog(vs),ctx.getShaderInfoLog(fs)].filter(Boolean).join('\n')||'Program link failed without a driver log';
-      };
-      const maxSide=Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
-      Object.assign(gpuReport,{maxSide,attributes:gl.getContextAttributes(),version:gl.getParameter(gl.VERSION)});
-      startupStage='GPU capabilities';
-      const supportsHDR = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float');
-      const canSampleHDR = supportsHDR && !safeMode &&
-        gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES)?.includes(2);
-      Object.assign(gpuReport,{supportsHDR,canSampleHDR});
+      await requestGraphics();
+      startupStage='download';
+      const [THREE,{OrbitControls},gpu]=await loadEngine();
+      const {Water,Sky,EffectComposer,RenderPass,UnrealBloomPass,OutputPass,ShaderPass,FXAAShader}=gpu;
+      let maxSide=2048,supportsHDR=false,canSampleHDR=false;
+      if(!software)try{
+        startupStage='Three.js renderer';
+        if(gl.isContextLost())throw Error('Context lost during startup');
+        renderer=new THREE.WebGLRenderer({canvas,context:gl});
+        renderer.debug.onShaderError=(ctx,program,vs,fs)=>{
+          shaderFailure=[ctx.getProgramInfoLog(program),ctx.getShaderInfoLog(vs),ctx.getShaderInfoLog(fs)].filter(Boolean).join('\n')||'Program link failed without a driver log';
+        };
+        maxSide=Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
+        Object.assign(gpuReport,{maxSide,attributes:gl.getContextAttributes(),version:gl.getParameter(gl.VERSION)});
+        startupStage='GPU capabilities';
+        supportsHDR=renderer.extensions.has('EXT_color_buffer_float')||renderer.extensions.has('EXT_color_buffer_half_float');
+        canSampleHDR=supportsHDR&&!safeMode&&gl.getInternalformatParameter(gl.RENDERBUFFER,gl.RGBA16F,gl.SAMPLES)?.includes(2);
+        Object.assign(gpuReport,{supportsHDR,canSampleHDR});
+        renderer.outputColorSpace=THREE.SRGBColorSpace;
+        renderer.toneMapping=THREE.ACESFilmicToneMapping;
+        renderer.shadowMap.enabled=!compatibilityRequested;
+        renderer.info.autoReset=false;
+        renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+        renderer.shadowMap.autoUpdate=false;
+        renderer.shadowMap.needsUpdate=true;
+      }catch(error){switchToCPU(startupStage,error);}
+      displayMode();
       startupStage='Scene and texture generation';
-      renderer.outputColorSpace = THREE.SRGBColorSpace;
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 0.85;
-      renderer.shadowMap.enabled = !compatibilityRequested;
-      renderer.info.autoReset = false;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-      // Static phase: render the shadow atlas once; future moving cranes will invalidate it.
-      renderer.shadowMap.autoUpdate = false;
-      renderer.shadowMap.needsUpdate = true;
+      function invalidateShadows(){if(renderer)renderer.shadowMap.needsUpdate=true;}
       const scene = new THREE.Scene();
       scene.fog = new THREE.FogExp2(0xb6cdd0, 0.00029);
       const camera = new THREE.PerspectiveCamera(46, innerWidth / innerHeight, 0.6, 16000);
-      const controls = new OrbitControls(camera, canvas);
+      const controls = new OrbitControls(camera, viewport);
       controls.enableDamping = true;
       controls.dampingFactor = 0.065;
       controls.minDistance = 18;
@@ -241,7 +291,7 @@
       controls.minPolarAngle = 0.1;
       controls.maxTargetRadius = 560;
       controls.screenSpacePanning = false;
-      controls.listenToKeyEvents(canvas);
+      controls.listenToKeyEvents(viewport);
 
       function fitShipInPortrait() {
         // Fit the ship's berth envelope with margin for the bow and bridge.
@@ -294,14 +344,15 @@
         const value = Math.sin(index * 127.1 + 17.2) * 43758.5453;
         return value - Math.floor(value);
       }
-      const anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+      const anisotropy = software?1:Math.min(8, renderer.capabilities.getMaxAnisotropy());
       function canvasTexture(width, height, paint, color = true) {
         const c = document.createElement('canvas'); c.width = width; c.height = height;
-        const ctx = c.getContext('2d'); paint(ctx, width, height);
+        // Keep procedural source pixels CPU-readable on phones, even after a GPU reset.
+        const ctx = c.getContext('2d',{willReadFrequently:safeMode}); paint(ctx, width, height);
         let source=c;
-        if(compatibilityRequested&&Math.max(width,height)>512){
+        if((compatibilityRequested||software)&&Math.max(width,height)>512){
           source=document.createElement('canvas');source.width=width/2;source.height=height/2;
-          source.getContext('2d').drawImage(c,0,0,source.width,source.height);
+          source.getContext('2d',{willReadFrequently:safeMode}).drawImage(c,0,0,source.width,source.height);
           c.width=c.height=1;
         }
         const texture = new THREE.CanvasTexture(source);
@@ -382,17 +433,21 @@
 
       // Physical daylight and sky-derived image-based lighting for PBR surfaces.
       const sunDirection = new THREE.Vector3(-.48,.64,-.60).normalize();
-      const sky = new Sky(); sky.scale.setScalar(12000);
-      Object.assign(sky.material.uniforms.turbidity,{value:4.8});
-      sky.material.uniforms.rayleigh.value=1.65;
-      sky.material.uniforms.mieCoefficient.value=.006;
-      sky.material.uniforms.mieDirectionalG.value=.82;
-      sky.material.uniforms.sunPosition.value.copy(sunDirection);
-      if(!compatibilityRequested)scene.add(sky);else scene.background=scene.fog.color;
-      const environmentScene = new THREE.Scene();
-      const environmentSky = sky.clone(); environmentScene.add(environmentSky);
-      const pmrem = supportsHDR && !safeMode ? new THREE.PMREMGenerator(renderer) : null;
-      let environment;
+      const sky=software?null:new Sky();
+      const environmentScene=new THREE.Scene();
+      if(sky){
+        sky.scale.setScalar(12000);
+        Object.assign(sky.material.uniforms.turbidity,{value:4.8});
+        sky.material.uniforms.rayleigh.value=1.65;
+        sky.material.uniforms.mieCoefficient.value=.006;
+        sky.material.uniforms.mieDirectionalG.value=.82;
+        sky.material.uniforms.sunPosition.value.copy(sunDirection);
+        if(!compatibilityRequested)scene.add(sky);else scene.background=scene.fog.color;
+        const environmentSky = sky.clone(); environmentScene.add(environmentSky);
+      }
+      let pmrem=null,environment;
+      if(supportsHDR&&!safeMode)try{pmrem=new THREE.PMREMGenerator(renderer);}
+      catch(error){switchToCPU('Sky lighting',error);}
       scene.environmentIntensity = .65;
       // Reuse PMREM for debounced time-of-day environment updates.
       const sun = new THREE.DirectionalLight(0xfff3d9, 3.1);
@@ -425,53 +480,55 @@
         }`;
       // Concentric grid gives the near harbour actual wave displacement without
       // spending fine triangles at the horizon. No third-party geometry assets.
-      const seaSegments=safeMode?96:160,seaRings=safeMode?64:112,seaVertices=[-90,0,0],seaIndices=[];
-      for(let j=1;j<=seaRings;j++){
-        const radius=j<seaRings*.76?j*7:seaRings*.76*7+Math.pow((j-seaRings*.76)/(seaRings*.24),2)*16500;
-        for(let i=0;i<seaSegments;i++){const a=i/seaSegments*Math.PI*2;seaVertices.push(-90+Math.cos(a)*radius,Math.sin(a)*radius,0);}
-      }
-      for(let i=0;i<seaSegments;i++)seaIndices.push(0,1+i,1+(i+1)%seaSegments);
-      for(let j=1;j<seaRings;j++)for(let i=0;i<seaSegments;i++){
-        const a=1+(j-1)*seaSegments+i,b=1+(j-1)*seaSegments+(i+1)%seaSegments,c=a+seaSegments,d=b+seaSegments;
-        seaIndices.push(a,c,b,b,c,d);
-      }
-      const waterGeometry=new THREE.BufferGeometry();waterGeometry.setAttribute('position',new THREE.Float32BufferAttribute(seaVertices,3));waterGeometry.setIndex(seaIndices);waterGeometry.computeVertexNormals();
-      const waters = {};
-      for(const [quality,size] of [['high',safeMode?512:1024],['low',safeMode?256:512]]){
-        const sea=new Water(waterGeometry,{textureWidth:size,textureHeight:size,waterNormals,
-          sunDirection,sunColor:0xfff2d8,waterColor:0x0b4d53,distortionScale:8.5,fog:true});
-        sea.rotation.x=-Math.PI/2;sea.position.y=.02;
-        sea.material.uniforms.size.value=1.25;
-        sea.material.vertexShader=waveGLSL+sea.material.vertexShader
-          .replace('worldPosition = mirrorCoord.xyzw;',`mirrorCoord.y += seaField(mirrorCoord.xz,time).x;worldPosition = mirrorCoord.xyzw;`)
-          .replace('vec4 mvPosition =  modelViewMatrix * vec4( position, 1.0 );','vec4 mvPosition = viewMatrix * worldPosition;');
-        sea.material.fragmentShader=waveGLSL+sea.material.fragmentShader
-          .replace('vec3 surfaceNormal = normalize( noise.xzy * vec3( 1.5, 1.0, 1.5 ) );',`vec3 field=seaField(worldPosition.xz,time);
-            vec2 footprint=fwidth(worldPosition.xz);
-            float range=length(eye-worldPosition.xyz);
-            float swellDetail=(1.0-smoothstep(130.0,900.0,range))/(1.0+dot(footprint,footprint)*0.18);
-            float rippleDetail=mix(0.39,0.17,smoothstep(80.0,1100.0,range));
-            vec2 chop=vec2(sin(worldPosition.x*.29+worldPosition.z*.76+time*1.65),cos(worldPosition.z*.42-worldPosition.x*.53+time*1.33));
-            vec2 slope=-field.yz*swellDetail+noise.xy*rippleDetail+chop*(.013+.019*noise.x)/(1.+dot(footprint,footprint)*.06);
-            vec3 surfaceNormal=normalize(vec3(slope.x,1.0,slope.y));`)
-          .replace('float rf0 = 0.3;', 'float rf0 = 0.055;')
-          .replace('sunColor * diffuseLight * 0.3','waterColor * (0.32 + diffuseLight * 0.5)')
-          .replace('sunLight( surfaceNormal, eyeDirection, 100.0, 2.0, 0.5','sunLight( surfaceNormal, eyeDirection, 320.0, 1.1, 0.5')
-          .replace('vec3( 0.1 ) + reflectionSample * 0.9 + reflectionSample * specularLight','reflectionSample * 0.90 + waterColor * 0.10 + specularLight * 0.35')
-          .replace('vec3 outgoingLight = albedo;',`float coastal=exp(-abs(worldPosition.x-60.0)*.045)*step(abs(worldPosition.z),310.0);
-            float channel=smoothstep(0.,1.,.48+.23*sin(worldPosition.x*.032+worldPosition.z*.017)+.24*cos(worldPosition.z*.046+noise.x));
-            float contact=exp(-max(0.,abs(worldPosition.x-34.)-19.)*.25)*(1.-smoothstep(120.,165.,abs(worldPosition.z-8.)));
-            vec3 outgoingLight=(albedo+waterColor*vec3(.05,.36,.29)*(channel+coastal))*(1.-.44*contact);`);
-        // Fog must be mixed in linear light before the output transform.
-        sea.material.fragmentShader=sea.material.fragmentShader.replace('#include <fog_fragment>','').replace('#include <tonemapping_fragment>','#include <fog_fragment>\n#include <tonemapping_fragment>');
-        if(compatibilityRequested){
-          sea.onBeforeRender=()=>{};
-          sea.material=new THREE.MeshPhongMaterial({color:0x227786,normalMap:waterNormals,normalScale:new THREE.Vector2(.3,.3),shininess:75});
-          waterNormals.repeat.set(300,300);
+      const waters={};
+      if(!software){
+        const seaSegments=safeMode?96:160,seaRings=safeMode?64:112,seaVertices=[-90,0,0],seaIndices=[];
+        for(let j=1;j<=seaRings;j++){
+          const radius=j<seaRings*.76?j*7:seaRings*.76*7+Math.pow((j-seaRings*.76)/(seaRings*.24),2)*16500;
+          for(let i=0;i<seaSegments;i++){const a=i/seaSegments*Math.PI*2;seaVertices.push(-90+Math.cos(a)*radius,Math.sin(a)*radius,0);}
         }
-        sea.visible=false;sea.frustumCulled=false;scene.add(sea);waters[quality]=sea;
-      }
+        for(let i=0;i<seaSegments;i++)seaIndices.push(0,1+i,1+(i+1)%seaSegments);
+        for(let j=1;j<seaRings;j++)for(let i=0;i<seaSegments;i++){
+          const a=1+(j-1)*seaSegments+i,b=1+(j-1)*seaSegments+(i+1)%seaSegments,c=a+seaSegments,d=b+seaSegments;
+          seaIndices.push(a,c,b,b,c,d);
+        }
+        const waterGeometry=new THREE.BufferGeometry();waterGeometry.setAttribute('position',new THREE.Float32BufferAttribute(seaVertices,3));waterGeometry.setIndex(seaIndices);waterGeometry.computeVertexNormals();
+        for(const [quality,size] of [['high',safeMode?512:1024],['low',safeMode?256:512]]){
+          const sea=new Water(waterGeometry,{textureWidth:size,textureHeight:size,waterNormals,
+            sunDirection,sunColor:0xfff2d8,waterColor:0x0b4d53,distortionScale:8.5,fog:true});
+          sea.rotation.x=-Math.PI/2;sea.position.y=.02;
+          sea.material.uniforms.size.value=1.25;
+          sea.material.vertexShader=waveGLSL+sea.material.vertexShader
+            .replace('worldPosition = mirrorCoord.xyzw;',`mirrorCoord.y += seaField(mirrorCoord.xz,time).x;worldPosition = mirrorCoord.xyzw;`)
+            .replace('vec4 mvPosition =  modelViewMatrix * vec4( position, 1.0 );','vec4 mvPosition = viewMatrix * worldPosition;');
+          sea.material.fragmentShader=waveGLSL+sea.material.fragmentShader
+            .replace('vec3 surfaceNormal = normalize( noise.xzy * vec3( 1.5, 1.0, 1.5 ) );',`vec3 field=seaField(worldPosition.xz,time);
+              vec2 footprint=fwidth(worldPosition.xz);
+              float range=length(eye-worldPosition.xyz);
+              float swellDetail=(1.0-smoothstep(130.0,900.0,range))/(1.0+dot(footprint,footprint)*0.18);
+              float rippleDetail=mix(0.39,0.17,smoothstep(80.0,1100.0,range));
+              vec2 chop=vec2(sin(worldPosition.x*.29+worldPosition.z*.76+time*1.65),cos(worldPosition.z*.42-worldPosition.x*.53+time*1.33));
+              vec2 slope=-field.yz*swellDetail+noise.xy*rippleDetail+chop*(.013+.019*noise.x)/(1.+dot(footprint,footprint)*.06);
+              vec3 surfaceNormal=normalize(vec3(slope.x,1.0,slope.y));`)
+            .replace('float rf0 = 0.3;', 'float rf0 = 0.055;')
+            .replace('sunColor * diffuseLight * 0.3','waterColor * (0.32 + diffuseLight * 0.5)')
+            .replace('sunLight( surfaceNormal, eyeDirection, 100.0, 2.0, 0.5','sunLight( surfaceNormal, eyeDirection, 320.0, 1.1, 0.5')
+            .replace('vec3( 0.1 ) + reflectionSample * 0.9 + reflectionSample * specularLight','reflectionSample * 0.90 + waterColor * 0.10 + specularLight * 0.35')
+            .replace('vec3 outgoingLight = albedo;',`float coastal=exp(-abs(worldPosition.x-60.0)*.045)*step(abs(worldPosition.z),310.0);
+              float channel=smoothstep(0.,1.,.48+.23*sin(worldPosition.x*.032+worldPosition.z*.017)+.24*cos(worldPosition.z*.046+noise.x));
+              float contact=exp(-max(0.,abs(worldPosition.x-34.)-19.)*.25)*(1.-smoothstep(120.,165.,abs(worldPosition.z-8.)));
+              vec3 outgoingLight=(albedo+waterColor*vec3(.05,.36,.29)*(channel+coastal))*(1.-.44*contact);`);
+          // Fog must be mixed in linear light before the output transform.
+          sea.material.fragmentShader=sea.material.fragmentShader.replace('#include <fog_fragment>','').replace('#include <tonemapping_fragment>','#include <fog_fragment>\n#include <tonemapping_fragment>');
+          if(compatibilityRequested){
+            sea.onBeforeRender=()=>{};
+            sea.material=new THREE.MeshPhongMaterial({color:0x227786,normalMap:waterNormals,normalScale:new THREE.Vector2(.3,.3),shininess:75});
+            waterNormals.repeat.set(300,300);
+          }
+          sea.visible=false;sea.frustumCulled=false;scene.add(sea);waters[quality]=sea;
+        }
 
+      }
       const unitBox = new THREE.BoxGeometry(1,1,1);
       function box(w,h,d,material,x,y,z,parent=scene){
         const mesh=new THREE.Mesh(unitBox,material);mesh.scale.set(w,h,d);mesh.position.set(x,y,z);
@@ -773,7 +830,7 @@
           if(count){near.instanceMatrix.needsUpdate=true;near.instanceColor.needsUpdate=true;near.computeBoundingSphere();}
           promoted+=count;
         });
-        containerDetail=promoted>0;renderer.shadowMap.needsUpdate=true;
+        containerDetail=promoted>0;invalidateShadows();
       }
 
       // White stern accommodation, wraparound bridge, deck ledges and dark glazing.
@@ -1470,7 +1527,7 @@
         updateMoorings(simulationTime);
         lighthouseBeam.rotation.y=simulationTime*.24;
         if(simulationTime-lastShadowUpdate>(quality==='high'?.2:.6)){
-          renderer.shadowMap.needsUpdate=true;
+          invalidateShadows();
           lastShadowUpdate=simulationTime;
         }
       }
@@ -1483,80 +1540,107 @@
         syncSimulationVisuals();
       }
 
-      // WebGL 2 does not guarantee that half-float framebuffers are renderable.
-      const sceneTarget = new THREE.WebGLRenderTarget(1, 1, {
-        type: supportsHDR && !safeMode ? THREE.HalfFloatType : THREE.UnsignedByteType
-      });
-      const composer=new EffectComposer(renderer, sceneTarget);
-      composer.addPass(new RenderPass(scene,camera));
-      const bloom = supportsHDR && !safeMode ? new UnrealBloomPass(new THREE.Vector2(innerWidth,innerHeight),.13,.5,1.25) : null;
-      if (bloom) composer.addPass(bloom);
-      composer.addPass(new OutputPass());
-      const edgeAA=new ShaderPass(FXAAShader);composer.addPass(edgeAA);
+      // Create GPU-only passes only for the full WebGL path.
+      let composer=null,bloom=null,edgeAA=null,raster=null;
+      if(!software&&!compatibilityRequested)try{
+        const target=new THREE.WebGLRenderTarget(1,1,{type:supportsHDR&&!safeMode?THREE.HalfFloatType:THREE.UnsignedByteType});
+        composer=new EffectComposer(renderer,target);
+        composer.addPass(new RenderPass(scene,camera));
+        if(supportsHDR&&!safeMode){
+          bloom=new UnrealBloomPass(new THREE.Vector2(1,1),.13,.5,1.25);
+          composer.addPass(bloom);
+        }
+        composer.addPass(new OutputPass());
+        edgeAA=new ShaderPass(FXAAShader);composer.addPass(edgeAA);
+      }catch(error){
+        pmrem=composer=edgeAA=bloom=null;
+        switchToCPU('Post-processing',error);
+      }
       const qualitySelect=document.querySelector('#quality');
+      function qualityKey(){return software?'aurora-cpu-quality':mobileDevice?'aurora-mobile-quality':'aurora-quality';}
       let quality='high',water=waters.high,reflectionRevision=0;
       let budgetScale=1,frameWindow=0,windowTime=0,checkGPU=true;
       function resize(){
         checkGPU=true;
-        const limit=quality==='high'?(safeMode?1.5:1.65):1;
-        const ratio=budgetScale*Math.min(devicePixelRatio,limit,maxSide/Math.max(innerWidth,innerHeight),compatibilityRequested?Math.sqrt(340000/(innerWidth*innerHeight)):Infinity,Math.sqrt((safeMode?(quality==='high'?1250000:620000):3200000)/(innerWidth*innerHeight)));
-        renderer.setPixelRatio(ratio);renderer.setSize(innerWidth,innerHeight);
-        if(!compatibilityRequested){composer.setPixelRatio(ratio);composer.setSize(innerWidth,innerHeight);}
+        const w=Math.max(1,innerWidth),h=Math.max(1,innerHeight);
+        const high=quality==='high';
+        const pixels=software?(high?520000:240000):compatibilityRequested?340000:safeMode?(high?1250000:620000):3200000;
+        const limit=high?(safeMode?1.5:1.65):1;
+        const ratio=budgetScale*Math.min(devicePixelRatio,limit,(software?2048:maxSide)/Math.max(w,h),Math.sqrt(pixels/(w*h)));
+        if(software){
+          if(!raster)raster=softwareRenderer(canvas);
+          raster.resize(Math.max(1,Math.floor(w*ratio)),Math.max(1,Math.floor(h*ratio)));
+        }else try{
+          if(gl.isContextLost())throw Error('WebGL context lost while sizing the canvas');
+          renderer.setDrawingBufferSize(w,h,ratio);
+          if(composer){
+            composer.setSize(canvas.width,canvas.height);
+            edgeAA.uniforms.resolution.value.set(1/canvas.width,1/canvas.height);
+          }
+        }catch(error){recoverGraphics('Drawing buffer',error);return;}
         Object.assign(gpuReport,{width:canvas.width,height:canvas.height,ratio});
-        camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();
-        edgeAA.uniforms.resolution.value.set(1/(innerWidth*ratio),1/(innerHeight*ratio));
+        camera.aspect=w/h;camera.updateProjectionMatrix();
         reflectionRevision++;
       }
-      function setQuality(value, save=false){
-        qualitySelect.disabled=compatibilityRequested;
+      function setQuality(value,save=false){
+        qualitySelect.disabled=compatibilityRequested&&!software;
         quality=value;qualitySelect.value=value;
         if(save)budgetScale=1;
-        for(const [key,sea] of Object.entries(waters))sea.visible=key===value;
+        for(const [key,sea] of Object.entries(waters))sea.visible=!software&&key===value;
         water=waters[value];
-        if (bloom) bloom.enabled=value==='high';
-        const samples=value==='high'&&canSampleHDR?2:0;
-        edgeAA.enabled=samples===0;
-        for(const target of [composer.renderTarget1,composer.renderTarget2]){
-          if(target.samples!==samples){target.samples=samples;target.dispose();}
+        if(!software){
+          if(bloom)bloom.enabled=value==='high';
+          if(composer){
+            const samples=value==='high'&&canSampleHDR?2:0;
+            edgeAA.enabled=samples===0;
+            for(const target of [composer.renderTarget1,composer.renderTarget2]){
+              if(target.samples!==samples){target.samples=samples;target.dispose();}
+            }
+          }
+          const resolution=value==='high'?(safeMode?1024:2048):(safeMode?512:1024);
+          sun.shadow.mapSize.set(resolution,resolution);
+          if(sun.shadow.map){sun.shadow.map.dispose();sun.shadow.map=null;}
+          invalidateShadows();
         }
-        const resolution=value==='high'?(safeMode?1024:2048):(safeMode?512:1024);
-        sun.shadow.mapSize.set(resolution,resolution);
-        if(sun.shadow.map){sun.shadow.map.dispose();sun.shadow.map=null;}
-        renderer.shadowMap.needsUpdate=true;resize();
-        if(save) try{localStorage.setItem(qualityKey,value);}catch{}
+        resize();
+        if(save)try{localStorage.setItem(qualityKey(),value);}catch{}
       }
-      let savedQuality;try{savedQuality=localStorage.getItem(qualityKey);}catch{}
-      const defaultQuality = safeMode || !supportsHDR ? 'low' : 'high';
-      const preferredQuality = ['low','high'].includes(savedQuality) ? savedQuality : defaultQuality;
-      setQuality(compatibilityRequested ? 'low' : preferredQuality);
+      function initialQuality(){
+        if(compatibilityRequested&&!software)return 'low';
+        let saved;try{saved=localStorage.getItem(qualityKey());}catch{}
+        if(['low','high'].includes(saved))return saved;
+        return safeMode||!supportsHDR?'low':'high';
+      }
       // Phase 5 — continuous solar time. No external sky, star or lighting textures.
       let timeOfDay=12,nightAmount=0,environmentTimer;
       const hemisphere=scene.children.find(o=>o.isHemisphereLight);
       if(!pmrem)hemisphere.groundColor.set(0x9aacbc);
       const moonFill=new THREE.DirectionalLight(0x8faed4,0);moonFill.position.set(-300,500,200);scene.add(moonFill);
-      sky.material.uniforms.nightBlend={value:0};
-      sky.material.uniforms.horizonHaze={value:scene.fog.color};
-      sky.material.fragmentShader=`uniform float nightBlend;
-        uniform vec3 horizonHaze;
-        float cloudHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
-        float cloudNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);return mix(mix(cloudHash(i),cloudHash(i+vec2(1,0)),f.x),mix(cloudHash(i+vec2(0,1)),cloudHash(i+vec2(1)),f.x),f.y);}
-        `+sky.material.fragmentShader;
-      sky.material.fragmentShader=sky.material.fragmentShader.replace('#include <tonemapping_fragment>',`
-        vec3 skyDir=normalize(vWorldPosition);
-        vec2 cp=skyDir.xz/(max(skyDir.y,.03)+.3)*3.0;
-        float wisps=cloudNoise(cp)*.6+cloudNoise(cp*2.7)*.27+cloudNoise(cp*6.1)*.13;
-        float cloud=smoothstep(.54,.78,wisps)*smoothstep(.02,.25,skyDir.y)*.52;
-        gl_FragColor.rgb=mix(gl_FragColor.rgb,vec3(1.15,1.2,1.2),cloud);
-        float elevation=max(direction.y,0.0);
-        float horizon = pow(1.0-elevation,3.0);
-        float blueLight=smoothstep(.01,.24,elevation)*smoothstep(.04,.48,vSunDirection.y);
-        gl_FragColor.rgb*=mix(vec3(1.0),vec3(.36,.73,1.08),blueLight);
-        gl_FragColor.rgb=mix(gl_FragColor.rgb,vec3(.003,.006,.016)+vec3(.009,.013,.024)*horizon,nightBlend);
-        // The far sea fades to this same linear fog colour. Keep the solar disk visible.
-        float marineLayer=1.0-smoothstep(.012,.105,elevation);
-        gl_FragColor.rgb=mix(gl_FragColor.rgb,horizonHaze,marineLayer*(1.0-sundisk));
-        #include <tonemapping_fragment>`);
-      sky.material.needsUpdate=true;
+      if(sky){
+        sky.material.uniforms.nightBlend={value:0};
+        sky.material.uniforms.horizonHaze={value:scene.fog.color};
+        sky.material.fragmentShader=`uniform float nightBlend;
+          uniform vec3 horizonHaze;
+          float cloudHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+          float cloudNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);return mix(mix(cloudHash(i),cloudHash(i+vec2(1,0)),f.x),mix(cloudHash(i+vec2(0,1)),cloudHash(i+vec2(1)),f.x),f.y);}
+          `+sky.material.fragmentShader;
+        sky.material.fragmentShader=sky.material.fragmentShader.replace('#include <tonemapping_fragment>',`
+          vec3 skyDir=normalize(vWorldPosition);
+          vec2 cp=skyDir.xz/(max(skyDir.y,.03)+.3)*3.0;
+          float wisps=cloudNoise(cp)*.6+cloudNoise(cp*2.7)*.27+cloudNoise(cp*6.1)*.13;
+          float cloud=smoothstep(.54,.78,wisps)*smoothstep(.02,.25,skyDir.y)*.52;
+          gl_FragColor.rgb=mix(gl_FragColor.rgb,vec3(1.15,1.2,1.2),cloud);
+          float elevation=max(direction.y,0.0);
+          float horizon = pow(1.0-elevation,3.0);
+          float blueLight=smoothstep(.01,.24,elevation)*smoothstep(.04,.48,vSunDirection.y);
+          gl_FragColor.rgb*=mix(vec3(1.0),vec3(.36,.73,1.08),blueLight);
+          gl_FragColor.rgb=mix(gl_FragColor.rgb,vec3(.003,.006,.016)+vec3(.009,.013,.024)*horizon,nightBlend);
+          // The far sea fades to this same linear fog colour. Keep the solar disk visible.
+          float marineLayer=1.0-smoothstep(.012,.105,elevation);
+          gl_FragColor.rgb=mix(gl_FragColor.rgb,horizonHaze,marineLayer*(1.0-sundisk));
+          #include <tonemapping_fragment>`);
+        sky.material.needsUpdate=true;
+      }
       const starPositions=[];
       for(let i=0;i<600;i++){
         const a=random()*Math.PI*2,y=.12+random()*.88,r=Math.sqrt(1-y*y)*6500;
@@ -1597,10 +1681,13 @@
       const dayFog=new THREE.Color(0xb8ced3),twilightFog=new THREE.Color(0xbe9385),nightFog=new THREE.Color(0x101e33);
       const warmSun=new THREE.Color(0xff9c53),whiteSun=new THREE.Color(0xfff3d9);
       function refreshEnvironment(){
-        const next=pmrem.fromScene(environmentScene,.04,.1,20000);
-        environment?.dispose();
-        environment=next;scene.environment=next.texture;
-        reflectionRevision++;
+        if(!pmrem)return;
+        try{
+          const next=pmrem.fromScene(environmentScene,.04,.1,20000);
+          environment?.dispose();
+          environment=next;scene.environment=next.texture;
+          reflectionRevision++;
+        }catch(error){recoverGraphics('Environment lighting',error);}
       }
       function updateNightLights(){
         floodLights.forEach((light,i)=>{light.intensity=nightAmount*(i<3||quality==='high'?15000:0);light.visible=light.intensity>0;});
@@ -1615,10 +1702,12 @@
         const warmth=1-THREE.MathUtils.smoothstep(altitude,.02,.5);
         const azimuth=(timeOfDay-12)*Math.PI/12-.68;
         sunDirection.set(Math.sin(azimuth)*Math.cos(altitude),Math.sin(altitude),-Math.cos(azimuth)*Math.cos(altitude));
-        sky.material.uniforms.sunPosition.value.copy(sunDirection);
-        sky.material.uniforms.nightBlend.value=nightAmount;
-        sky.material.uniforms.turbidity.value=4.8+warmth*2;
-        sky.material.uniforms.rayleigh.value=1.65+warmth*.8;
+        if(sky){
+          sky.material.uniforms.sunPosition.value.copy(sunDirection);
+          sky.material.uniforms.nightBlend.value=nightAmount;
+          sky.material.uniforms.turbidity.value=4.8+warmth*2;
+          sky.material.uniforms.rayleigh.value=1.65+warmth*.8;
+        }
         sun.position.copy(sunDirection).multiplyScalar(750).add(sun.target.position);
         sun.color.copy(whiteSun).lerp(warmSun,warmth);
         sun.intensity=3.5*daylight*Math.max(.08,Math.sin(altitude));
@@ -1629,7 +1718,7 @@
         scene.environmentIntensity=THREE.MathUtils.lerp(.32,.8,daylight);
         scene.fog.color.copy(dayFog).lerp(twilightFog,warmth*.6).lerp(nightFog,nightAmount);
         scene.fog.density=THREE.MathUtils.lerp(.00042,.0004,nightAmount);
-        renderer.toneMappingExposure=THREE.MathUtils.lerp(1.1,.8,daylight);
+        if(renderer)renderer.toneMappingExposure=THREE.MathUtils.lerp(1.1,.8,daylight);
         glass.emissive.set(0xffc578);glass.emissiveIntensity=nightAmount*1.3;
         lampMaterial.emissiveIntensity=nightAmount*5;
         poolMaterial.opacity=nightAmount*.45;starMaterial.opacity=nightAmount*.65;foamMat.opacity=THREE.MathUtils.lerp(.2,.62,daylight);
@@ -1640,7 +1729,7 @@
           sea.material.uniforms.sunColor.value.copy(sun.color).multiplyScalar(daylight);
           sea.material.uniforms.waterColor.value.set(0x0b4d53).lerp(new THREE.Color(0x06101e),nightAmount);
         }
-        updateNightLights();renderer.shadowMap.needsUpdate=true;
+        updateNightLights();invalidateShadows();
         reflectionRevision++;
         document.body.classList.toggle('night',nightAmount>.5);
         const minutes=Math.round(timeOfDay*60),label=nightAmount>.8?'NIGHT':timeOfDay<8?'DAWN':timeOfDay>16?'SUNSET':'DAYLIGHT';
@@ -1658,6 +1747,8 @@
       document.querySelector('#time').addEventListener('input',event=>setTimeOfDay(event.target.value));
       document.querySelectorAll('[data-hour]').forEach(button=>button.addEventListener('click',()=>setTimeOfDay(button.dataset.hour)));
       let savedTime=12;try{const value=localStorage.getItem('aurora-time');if(value!==null&&Number.isFinite(Number(value)))savedTime=Number(value);}catch{}
+      startupStage='Drawing buffer';
+      setQuality(initialQuality());
       startupStage='Lighting and environment';
       setTimeOfDay(captureHour ?? (shotMode ? 12 : savedTime), false, true);
 
@@ -1681,7 +1772,7 @@
       function updateCameraHint() {
         const hint = fixedCamera ? 'Fixed camera · Reset view to explore' : cameraHints[cameraMode];
         cameraHelp.textContent = hint;
-        canvas.setAttribute('aria-label', 'Interactive 3D Halvard harbour. ' + hint);
+        viewport.setAttribute('aria-label', 'Interactive 3D Halvard harbour. ' + hint);
       }
       updateCameraHint();
       function showNotice(message){const el=document.querySelector('#status');el.textContent=message;el.style.display='block';clearTimeout(showNotice.timer);showNotice.timer=setTimeout(()=>el.style.display='none',5000);}
@@ -1741,7 +1832,7 @@
       function setCameraMode(mode){
         if(!['orbit','drone','walk','tour','pilot','tug'].includes(mode))return;
         fixedCamera=shotMode;
-        pressed.clear();lookPointer=null;if(document.pointerLockElement===canvas)document.exitPointerLock();
+        pressed.clear();lookPointer=null;if(document.pointerLockElement===viewport)document.exitPointerLock();
         if(controls.enabled){controls.enableDamping=false;controls.update();controls.enableDamping=true;}
         cameraVelocity.set(0,0,0);cameraMode=mode;cameraSelect.value=mode;controls.enabled=mode==='orbit';
         if(mode==='pilot'||mode==='tug')followBoat(boatRoutes[mode==='pilot'?1:0],null);
@@ -1755,7 +1846,7 @@
         lookEuler.setFromQuaternion(camera.quaternion,'YXZ');yaw=lookEuler.y;pitch=lookEuler.x;
         document.querySelector('#touch-move').hidden=mode!=='walk'&&mode!=='drone';
         document.querySelectorAll('[data-vertical]').forEach(el=>el.hidden=mode!=='drone');
-        updateCameraHint();canvas.focus({preventScroll:true});
+        updateCameraHint();viewport.focus({preventScroll:true});
       }
       cameraSelect.addEventListener('change',()=>setCameraMode(cameraSelect.value));
       function editable(target){return target instanceof Element&&!!target.closest('input,select,textarea,[contenteditable=true]');}
@@ -1766,26 +1857,26 @@
       window.addEventListener('keyup',event=>pressed.delete(event.code));
       window.addEventListener('blur',()=>{pressed.clear();lookPointer=null;});
       document.addEventListener('pointerlockchange',()=>{pressed.clear();lookPointer=null;});
-      canvas.addEventListener('pointerdown',event=>{
+      viewport.addEventListener('pointerdown',event=>{
         if(cameraMode!=='drone'&&cameraMode!=='walk')return;
-        if(event.button!==0||lookPointer!==null||document.pointerLockElement===canvas)return;
+        if(event.button!==0||lookPointer!==null||document.pointerLockElement===viewport)return;
         lookPointer=event.pointerId;lastLookX=event.clientX;lastLookY=event.clientY;
-        canvas.setPointerCapture(event.pointerId);
-        canvas.focus({preventScroll:true});
-        if(event.pointerType==='mouse'&&canvas.requestPointerLock){
-          try{const request=canvas.requestPointerLock();request?.catch(()=>showNotice('Drag the scene to look around.'));}catch{showNotice('Drag the scene to look around.');}
+        viewport.setPointerCapture(event.pointerId);
+        viewport.focus({preventScroll:true});
+        if(event.pointerType==='mouse'&&viewport.requestPointerLock){
+          try{const request=viewport.requestPointerLock();request?.catch(()=>showNotice('Drag the scene to look around.'));}catch{showNotice('Drag the scene to look around.');}
         }
       });
-      canvas.addEventListener('pointermove',event=>{
+      viewport.addEventListener('pointermove',event=>{
         if(cameraMode!=='drone'&&cameraMode!=='walk')return;
-        const locked=document.pointerLockElement===canvas;
+        const locked=document.pointerLockElement===viewport;
         if(locked ? event.pointerType!=='mouse' : event.pointerId!==lookPointer)return;
         const dx=locked?event.movementX:event.clientX-lastLookX,dy=locked?event.movementY:event.clientY-lastLookY;
         lastLookX=event.clientX;lastLookY=event.clientY;
         yaw-=dx*.0025;pitch=THREE.MathUtils.clamp(pitch-dy*.0025,-1.45,1.45);
       });
       for(const type of ['pointerup','pointercancel','lostpointercapture']){
-        canvas.addEventListener(type,event=>{if(event.pointerId===lookPointer)lookPointer=null;});
+        viewport.addEventListener(type,event=>{if(event.pointerId===lookPointer)lookPointer=null;});
       }
       document.querySelectorAll('[data-move]').forEach(button=>{
         button.addEventListener('pointerdown',event=>{pressed.add(button.dataset.move);button.setPointerCapture(event.pointerId);event.preventDefault();});
@@ -1894,22 +1985,49 @@
         resize();if(changed&&home)resetView();
         if(shotMode && document.body.dataset.ready==='true') renderFrame();
       });
-      canvas.addEventListener('webglcontextlost',event=>{
-        event.preventDefault();
-        renderer.setAnimationLoop(null);
+      function recoverGraphics(stage,error){
+        if(software)return;
+        switchToCPU(stage,error);
         clearTimeout(environmentTimer);
-        fail(new Error(event.statusMessage||'The browser lost the allocated GPU context.'),'Context loss');
+        pmrem=environment=scene.environment=composer=edgeAA=bloom=null;
+        budgetScale=1;frameWindow=windowTime=0;
+        setQuality(initialQuality());
+        setTimeOfDay(timeOfDay,false);
+        if(!shotMode&&document.body.dataset.ready)showNotice('Graphics interrupted. Continuing in software 3D.');
+      }
+      canvas.addEventListener('webglcontextlost',event=>{
+        if(software)return;
+        try{
+          recoverGraphics('Context loss',event.statusMessage||'Browser lost the WebGL context.');
+          if(shotMode)renderFrame();
+        }catch(error){fail(error,'Software renderer');}
       });
-
       const clock=new THREE.Clock();let frameCount=0;
       const metrics={phase:6,quality,frames:0,drawCalls:0,triangles:0,fps:0};let frameAverage=1/60;
       // Read-only inspection point for browser verification; not a runtime dependency.
-      Object.defineProperty(window,'harbourDiagnostics',{get:()=>({...metrics,paused,camera:camera.position.toArray(),target:controls.target.toArray(),reflectionSize:compatibilityRequested?0:quality==='high'?(safeMode?512:1024):(safeMode?256:512),safeMode,instancedMeshes:(()=>{let count=0;scene.traverse(x=>{if(x.isInstancedMesh)count++;});return count;})(),containerCount:containerSlots.length,containerBatches:containerBatches.length+containerDetailBatches.length,detailedContainers:containerDetailBatches.reduce((n,m)=>n+m.count,0),containerDetail,shipName:ship.name,quayCranes:craneStations.length,yardContainers:yardContainerCount,simulationTime,physicsSteps,fixedStep,waveHeight:seaHeight(0,0,simulationTime),cameraMode,audioMuted:sound.muted,audioState:sound.context?.state||'not started',audioVoices:sound.voices.size,timeOfDay,nightAmount,activeFloodlights:floodLights.filter(l=>l.intensity>0).length,beaconIntensity:beacon.intensity,windowEmission:glass.emissiveIntensity,craneCycles:craneLoads.map(l=>({state:l.state,owner:l.owner,x:l.x,y:l.y,truck:l.truck.toArray(),sway:l.sway,speed:l.speed,phase:l.phase})),boats:boatRoutes.map(r=>({name:r.boat.name,position:r.boat.position.toArray(),speed:r.speed,roll:r.boat.rotation.z,pitch:r.boat.rotation.x,heading:r.heading,wakeSamples:r.history.length}))})});
-      function renderFrame(){
-        try {
-          renderNextFrame();
-        } catch(error) {
-          renderer.setAnimationLoop(null);
+      Object.defineProperty(window,'harbourDiagnostics',{get:()=>({...metrics,renderer:gpuReport.renderer,paused,camera:camera.position.toArray(),target:controls.target.toArray(),reflectionSize:software||compatibilityRequested?0:quality==='high'?(safeMode?512:1024):(safeMode?256:512),safeMode,instancedMeshes:(()=>{let count=0;scene.traverse(x=>{if(x.isInstancedMesh)count++;});return count;})(),containerCount:containerSlots.length,containerBatches:containerBatches.length+containerDetailBatches.length,detailedContainers:containerDetailBatches.reduce((n,m)=>n+m.count,0),containerDetail,shipName:ship.name,quayCranes:craneStations.length,yardContainers:yardContainerCount,simulationTime,physicsSteps,fixedStep,waveHeight:seaHeight(0,0,simulationTime),cameraMode,audioMuted:sound.muted,audioState:sound.context?.state||'not started',audioVoices:sound.voices.size,timeOfDay,nightAmount,activeFloodlights:floodLights.filter(l=>l.intensity>0).length,beaconIntensity:beacon.intensity,windowEmission:glass.emissiveIntensity,craneCycles:craneLoads.map(l=>({state:l.state,owner:l.owner,x:l.x,y:l.y,truck:l.truck.toArray(),sway:l.sway,speed:l.speed,phase:l.phase})),boats:boatRoutes.map(r=>({name:r.boat.name,position:r.boat.position.toArray(),speed:r.speed,roll:r.boat.rotation.z,pitch:r.boat.rotation.x,heading:r.heading,wakeSamples:r.history.length}))})});
+      function drawGPU(){
+        if(gl.isContextLost())throw Error('WebGL context lost');
+        renderer.info.reset();
+        if(compatibilityRequested)renderer.render(scene,camera);
+        else composer.render();
+        if(shaderFailure)throw Error('Shader compilation or link failure: '+shaderFailure);
+        if(checkGPU||frameCount<2){
+          const code=gl.getError();
+          if(code!==gl.NO_ERROR)throw Error(({1285:'GPU out of memory',1286:'Incomplete framebuffer',37442:'Graphics context lost'})[code]||'WebGL error 0x'+code.toString(16));
+          checkGPU=false;
+        }
+        metrics.drawCalls=renderer.info.render.calls;metrics.triangles=renderer.info.render.triangles;
+      }
+      let previousFrame=-Infinity;
+      function renderFrame(now=0){
+        try{
+          if(!software||now-previousFrame>=31||shotMode){
+            previousFrame=now;
+            renderNextFrame();
+          }
+          if(!shotMode)requestAnimationFrame(renderFrame);
+        }catch(error){
           clearTimeout(environmentTimer);
           fail(error);
         }
@@ -1921,42 +2039,375 @@
         if(!fixedTime&&!paused)updateSimulation(dt);
         if(!shotMode)updateReadout();
         if(compatibilityRequested)waterNormals.offset.x=simulationTime*.012;
-        else water.material.uniforms.time.value=simulationTime;
+        else if(!software)water.material.uniforms.time.value=simulationTime;
         if(!fixedCamera)updateCamera(dt);
         // Keep the camera above sea level and above the quay when zooming close.
         const overQuay=camera.position.x>59&&camera.position.x<241&&Math.abs(camera.position.z)<301;
         if(!fixedCamera&&cameraMode==='orbit')camera.position.y=Math.max(camera.position.y,overQuay?5:1.8);
-        updateContainerDetail(quality==='high');
-        renderer.info.reset();
-        startupStage='Frame rendering';
-        if(compatibilityRequested)renderer.render(scene,camera);
-        else composer.render();
-        if(shaderFailure)throw Error('Shader compilation or link failure: '+shaderFailure);
-        if(checkGPU||frameCount<2){
-          const code=gl.getError();
-          if(code!==gl.NO_ERROR)throw Error(({1285:'GPU out of memory',1286:'Incomplete framebuffer',37442:'Graphics context lost'})[code]||'WebGL error 0x'+code.toString(16));
-          checkGPU=false;
+        updateContainerDetail(!software&&quality==='high');
+        if(!software){
+          try{drawGPU();}
+          catch(error){recoverGraphics('WebGL rendering',error);updateContainerDetail(false);}
+        }
+        if(software){
+          startupStage='Software rendering';
+          raster.draw();
         }
         // Adjust resolution only after sustained load, never during deterministic captures.
         if(safeMode&&!fixedTime&&elapsed<.5&&frameCount>20){
           windowTime+=elapsed;
           if(++frameWindow>=90){
             const fps=frameWindow/windowTime;
-            const scale=THREE.MathUtils.clamp(budgetScale+(fps<26?-.12:fps>53?.06:0),.64,1);
+            const scale=THREE.MathUtils.clamp(budgetScale+(fps<26?-.12:fps>(software?29:53)?.06:0),.64,1);
             if(scale!==budgetScale){budgetScale=scale;resize();}
             frameWindow=windowTime=0;
           }
         }
         frameCount++;metrics.frames=frameCount;metrics.quality=quality;
-        metrics.drawCalls=renderer.info.render.calls;metrics.triangles=renderer.info.render.triangles;
-        if(frameCount===(shotMode?1:2)){loading.classList.add('hidden');document.body.dataset.ready='true';}
+        if(!document.body.dataset.ready&&(shotMode||software||frameCount>=2)){
+          loading.classList.add('hidden');document.body.dataset.ready='true';
+        }
       }
       // Replay exact physics ticks and upload the wake and mooring geometry once.
       const initialSteps = Math.max(1,Math.round((captureTime ?? 0)/fixedStep));
       while(physicsSteps<initialSteps)advancePhysics();
       syncSimulationVisuals();
       if(shotMode)renderFrame();
-      else renderer.setAnimationLoop(renderFrame);
+      else requestAnimationFrame(renderFrame);
+
+      // CPU fallback. Project the same Three.js meshes and instance matrices into a
+      // depth buffer. Only the final pixels go to Canvas 2D, with no WebGL dependency.
+      function softwareRenderer(surface){
+        const ctx=surface.getContext('2d',{alpha:false,willReadFrequently:true});
+        if(!ctx)throw Error('Canvas 2D could not start.');
+        const textures=new WeakMap(),scratch=document.createElement('canvas');
+        const scratch2d=scratch.getContext('2d',{willReadFrequently:true});
+        function levels(map){
+          const source=map.image;
+          if(textures.has(source))return textures.get(source);
+          const result=[];
+          // Generate mip levels so distant container lettering and stripes do not flicker.
+          for(let w=Math.min(512,source.width),h=Math.round(w*source.height/source.width);;){
+            scratch.width=w;scratch.height=h;
+            scratch2d.drawImage(source,0,0,w,h);
+            result.push({w,h,rgba:scratch2d.getImageData(0,0,w,h).data});
+            if(w<=8||h<=8)break;
+            w=Math.max(1,w>>1);h=Math.max(1,h>>1);
+          }
+          textures.set(source,result);
+          return result;
+        }
+        const view=new THREE.Matrix4(),local=new THREE.Matrix4(),modelView=new THREE.Matrix4();
+        const sunEye=new THREE.Vector3(),upEye=new THREE.Vector3(),instanceColor=new THREE.Color();
+        const previousView=new THREE.Matrix4(),transparent=[];
+        let w,h,cx,cy,focal,frame,pixels,depth,staticColor,staticZ,seaQ,revision=-1;
+        let fogR,fogG,fogB,day,warm,mapLevels,repeatX,repeatY,tintR,tintG,tintB,opacity;
+        let baseR,baseG,baseB,addR,addG,addB,basic,additive,emission,overlay,vertexColors,flood;
+        const beamPaint=new THREE.MeshBasicMaterial({color:0xffdfa6,transparent:true,blending:THREE.AdditiveBlending});
+        const near=camera.near;
+        function resize(width,height){
+          if(width===w&&height===h)return;
+          surface.width=w=width;surface.height=h=height;cx=(w-1)*.5;cy=(h-1)*.5;
+          frame=ctx.createImageData(w,h);pixels=frame.data;pixels.fill(255);
+          depth=new Float32Array(w*h);staticZ=new Float32Array(w*h);
+          staticColor=new Uint8ClampedArray(w*h*4);seaQ=new Float32Array(h);revision=-1;
+        }
+        // Perspective-correct scanlines. Q is reciprocal camera depth. Texture
+        // coordinates are interpolated as U*Q and V*Q, then divided at each sample.
+        let capacity=0,X,Y,Z,S,T,Q,U,V;
+        function reserve(n){
+          if(n+4<=capacity)return;
+          capacity=n+4;
+          [X,Y,Z,S,T,Q,U,V]=Array.from({length:8},()=>new Float64Array(capacity));
+        }
+        function triangle(a,b,c){
+          const ax=S[a],ay=T[a],bx=S[b],by=T[b],dx=S[c],dy=T[c];
+          const area=(bx-ax)*(dy-ay)-(dx-ax)*(by-ay);
+          if(area>=-.035||Math.max(ax,bx,dx)<0||Math.min(ax,bx,dx)>=w)return;
+          const start=Math.max(0,Math.ceil(Math.min(ay,by,dy))),stop=Math.min(h,Math.ceil(Math.max(ay,by,dy)));
+          if(stop<=start)return;
+          const ex=X[b]-X[a],ey=Y[b]-Y[a],ez=Z[a]-Z[b],fx=X[c]-X[a],fy=Y[c]-Y[a],fz=Z[a]-Z[c];
+          const nx=ey*fz-ez*fy,ny=ez*fx-ex*fz,nz=ex*fy-ey*fx;
+          const inv=1/Math.sqrt(nx*nx+ny*ny+nz*nz);
+          const direct=Math.max(0,(nx*sunEye.x+ny*sunEye.y+nz*sunEye.z)*inv)*day;
+          const up=(nx*upEye.x+ny*upEye.y+nz*upEye.z)*inv;
+          const light=basic?1:(.32+day*.46)*(1+up*.17)+flood;
+          const dist=(Z[a]+Z[b]+Z[c])/3;
+          const haze=Math.min(.98,dist*dist/(dist*dist+1900000));
+          const scatter=1-haze;
+          const vr=vertexColors&&a*3<vertexColors.length?Math.sqrt(vertexColors[a*3]):1;
+          const vg=vertexColors&&a*3<vertexColors.length?Math.sqrt(vertexColors[a*3+1]):1;
+          const vb=vertexColors&&a*3<vertexColors.length?Math.sqrt(vertexColors[a*3+2]):1;
+          const r=tintR*vr*(light*(.76+.24*day)+.47*direct)*scatter;
+          const g=tintG*vg*(light*(.94+.06*day)+(.39-.14*warm)*direct)*scatter;
+          const blue=tintB*vb*(light*(1.32-.22*day)+(.29-.21*warm)*direct)*scatter;
+          const ar=addR*scatter+fogR*haze,ag=addG*scatter+fogG*haze,ab=addB*scatter+fogB*haze;
+          const qx=((Q[b]-Q[a])*(dy-ay)-(Q[c]-Q[a])*(by-ay))/area;
+          const qy=((Q[c]-Q[a])*(bx-ax)-(Q[b]-Q[a])*(dx-ax))/area;
+          let ux=0,uy=0,vx=0,vy=0,tu=0,tv=0,tex=null,tw=1,th=1;
+          if(mapLevels){
+            tu=U[a]*Q[a];tv=V[a]*Q[a];
+            const du=U[b]*Q[b]-tu,dv=V[b]*Q[b]-tv,eu=U[c]*Q[c]-tu,ev=V[c]*Q[c]-tv;
+            ux=(du*(dy-ay)-eu*(by-ay))/area;uy=(eu*(bx-ax)-du*(dx-ax))/area;
+            vx=(dv*(dy-ay)-ev*(by-ay))/area;vy=(ev*(bx-ax)-dv*(dx-ax))/area;
+            const footprint=Math.abs(((U[b]-U[a])*(V[c]-V[a])-(U[c]-U[a])*(V[b]-V[a]))/area);
+            const lod=Math.max(0,Math.floor(.5*Math.log2(footprint*mapLevels[0].w*mapLevels[0].h)+.35));
+            const level=mapLevels[Math.min(mapLevels.length-1,lod)];
+            tex=level.rgba;tw=level.w;th=level.h;
+          }
+          if(T[a]>T[b]){const k=a;a=b;b=k;}
+          if(T[b]>T[c]){const k=b;b=c;c=k;}
+          if(T[a]>T[b]){const k=a;a=b;b=k;}
+          const long=(S[c]-S[a])/(T[c]-T[a]),top=(S[b]-S[a])/(T[b]-T[a]),bottom=(S[c]-S[b])/(T[c]-T[b]);
+          const qa=Q[a];
+          metrics.triangles++;
+          for(let y=start;y<stop;y++){
+            const left=S[a]+(y-T[a])*long;
+            const right=y<T[b]?S[a]+(y-T[a])*top:S[b]+(y-T[b])*bottom;
+            const x0=Math.max(0,Math.ceil(Math.min(left,right))),x1=Math.min(w,Math.ceil(Math.max(left,right)));
+            if(x1<=x0)continue;
+            let q=qa+qx*(x0-S[a])+qy*(y-T[a]),u=tu+ux*(x0-ax)+uy*(y-ay),v=tv+vx*(x0-ax)+vy*(y-ay);
+            for(let i=y*w+x0,end=y*w+x1;i<end;i++,q+=qx,u+=ux,v+=vx){
+              if(q<depth[i])continue;
+              let red=r+ar,green=g+ag,bl=blue+ab,alpha=opacity;
+              if(tex){
+                const s=u/q,t=v/q,ix=((s-Math.floor(s))*tw)|0,iy=((t-Math.floor(t))*th)|0;
+                const j=(iy*tw+ix)*4;
+                red=tex[j]*r/255+ar;green=tex[j+1]*g/255+ag;bl=tex[j+2]*blue/255+ab;
+                alpha*=tex[j+3]/255;
+              }
+              const offset=i*4;
+              if(overlay){
+                const keep=additive?1:1-alpha;
+                pixels[offset]=red*alpha+pixels[offset]*keep;
+                pixels[offset+1]=green*alpha+pixels[offset+1]*keep;
+                pixels[offset+2]=bl*alpha+pixels[offset+2]*keep;
+              }else{
+                depth[i]=q;pixels[offset]=red;pixels[offset+1]=green;pixels[offset+2]=bl;
+              }
+            }
+          }
+        }
+        // Clip triangles crossing the eye plane without stretching their UVs.
+        const clipped=new Int32Array(4);
+        function clip(a,b,c,n){
+          let previous=c,count=0;
+          for(let i=0;i<3;i++){
+            const id=i===0?a:i===1?b:c;
+            if((Z[id]>=near)!==(Z[previous]>=near)){
+              const t=(near-Z[previous])/(Z[id]-Z[previous]);
+              X[n]=X[previous]+t*(X[id]-X[previous]);Y[n]=Y[previous]+t*(Y[id]-Y[previous]);
+              Z[n]=near;Q[n]=1/near;S[n]=cx+focal*X[n]/near;T[n]=cy-focal*Y[n]/near;
+              U[n]=U[previous]+t*(U[id]-U[previous]);V[n]=V[previous]+t*(V[id]-V[previous]);
+              clipped[count++]=n++;
+            }
+            if(Z[id]>=near)clipped[count++]=id;
+            previous=id;
+          }
+          triangle(clipped[0],clipped[1],clipped[2]);
+          if(count===4)triangle(clipped[0],clipped[2],clipped[3]);
+        }
+        const groupView=new THREE.Matrix4();
+        function drawMesh(mesh){
+          const geometry=mesh.geometry,material=mesh.material===beamMaterial?beamPaint:mesh.material;
+          const pos=geometry.attributes.position,uv=geometry.attributes.uv;
+          if(!geometry.boundingSphere)geometry.computeBoundingSphere();
+          const bound=geometry.boundingSphere,center=bound.center;
+          const index=geometry.index?.array,n=pos.count,count=index?index.length:n;
+          reserve(n);
+          const color=material.color.getHex(),glow=material.emissive?.getHex()||0;
+          baseR=color>>16;baseG=(color>>8)&255;baseB=color&255;
+          emission=Math.min(1.35,material.emissiveIntensity||0);
+          addR=(glow>>16)*emission;addG=((glow>>8)&255)*emission;addB=(glow&255)*emission;
+          basic=material.isMeshBasicMaterial;additive=material.blending===THREE.AdditiveBlending;
+          overlay=material.transparent;
+          vertexColors=geometry.attributes.color?.array;
+          mapLevels=material.map&&uv?levels(material.map):null;
+          if(mapLevels){repeatX=material.map.repeat.x;repeatY=material.map.repeat.y;}
+          groupView.multiplyMatrices(view,mesh.matrixWorld);
+          metrics.drawCalls++;
+          for(let k=0,limit=mesh.isInstancedMesh?mesh.count:1;k<limit;k++){
+            if(mesh.isInstancedMesh){
+              mesh.getMatrixAt(k,local);
+              modelView.multiplyMatrices(groupView,local);
+            }else modelView.copy(groupView);
+            const m=modelView.elements;
+            const x=m[0]*center.x+m[4]*center.y+m[8]*center.z+m[12];
+            const y=m[1]*center.x+m[5]*center.y+m[9]*center.z+m[13];
+            const z=-(m[2]*center.x+m[6]*center.y+m[10]*center.z+m[14]);
+            const radius=bound.radius*modelView.getMaxScaleOnAxis();
+            if(z+radius<near||radius*focal<z*.45||Math.abs(x)>z*cx/focal+radius*1.8||Math.abs(y)>z*cy/focal+radius*1.15)continue;
+            if(geometry===cylinders&&z>radius*3&&focal*Math.sqrt(m[0]*m[0]+m[1]*m[1]+m[2]*m[2])<z*.12)continue;
+            opacity=material.opacity;
+            tintR=baseR;tintG=baseG;tintB=baseB;
+            if(mesh.instanceColor){
+              mesh.getColorAt(k,instanceColor);
+              if(mesh===wakes)opacity*=instanceColor.r;
+              else{tintR*=Math.sqrt(instanceColor.r);tintG*=Math.sqrt(instanceColor.g);tintB*=Math.sqrt(instanceColor.b);}
+            }
+            if(opacity<.005)continue;
+            flood=0;
+            if(nightAmount>.05&&radius<80){
+              const e=camera.matrixWorld.elements;
+              const wx=x*e[0]+y*e[4]-z*e[8]+e[12],wz=x*e[2]+y*e[6]-z*e[10]+e[14];
+              const dx=Math.max(0,Math.abs(wx-62)-34);
+              for(const station of craneStations){
+                const distance=dx*dx+(wz-station)**2;
+                if(distance<1400)flood=Math.max(flood,nightAmount*.64*(1-distance/1400));
+              }
+            }
+            const p=pos.array;
+            for(let i=0,j=0;i<n;i++,j+=3){
+              const vx=p[j],vy=p[j+1],vz=p[j+2];
+              X[i]=m[0]*vx+m[4]*vy+m[8]*vz+m[12];
+              Y[i]=m[1]*vx+m[5]*vy+m[9]*vz+m[13];
+              Z[i]=-(m[2]*vx+m[6]*vy+m[10]*vz+m[14]);
+              Q[i]=1/Z[i];S[i]=cx+focal*X[i]*Q[i];T[i]=cy-focal*Y[i]*Q[i];
+              if(mapLevels){
+                U[i]=uv.array[2*i]*repeatX;
+                V[i]=(1-uv.array[2*i+1])*repeatY;
+              }
+            }
+            for(let i=0;i<count;i+=3){
+              const a=index?index[i]:i,b=index?index[i+1]:i+1,c=index?index[i+2]:i+2;
+              if(Z[a]>=near&&Z[b]>=near&&Z[c]>=near)triangle(a,b,c);
+              else if(Z[a]>=near||Z[b]>=near||Z[c]>=near)clip(a,b,c,n);
+            }
+          }
+        }
+        // Reflect visible surfaces about y=0 using the same reciprocal depths.
+        // A half-resolution buffer and the procedural wave field keep this affordable.
+        let mirror,mirrorZ,mw,mh;
+        const normals=levels(waterNormals)[0].rgba;
+        const glint=new THREE.Vector3(),point=new THREE.Vector3();
+        function background(){
+          const m=camera.matrixWorld.elements;
+          const fog=scene.fog.color.getHex();fogR=fog>>16;fogG=(fog>>8)&255;fogB=fog&255;
+          const sunset=warm*Math.sqrt(day);
+          fogR+=65*sunset;fogG+=19*sunset;fogB-=7*sunset;
+          const skyR=9+day*70,skyG=21+day*141,skyB=44+day*171;
+          const solarX=cx-focal*sunEye.x/sunEye.z,solarY=cy+focal*sunEye.y/sunEye.z;
+          for(let y=0;y<h;y++){
+            const elevation=(cy-y)*m[5]/focal-m[9];
+            const q=seaQ[y]=Math.max(0,-elevation/Math.max(.1,camera.position.y));
+            depth.fill(q,y*w,(y+1)*w);
+            if(q>0)continue;
+            const f=Math.min(1,elevation*1.7)**.82;
+            const haze=day*46*(1-Math.exp(-elevation*34))*Math.exp(-elevation*5);
+            const r=fogR+(skyR-fogR)*f+haze,g=fogG+(skyG-fogG)*f+haze*.69,b=fogB+(skyB-fogB)*f+haze*.63;
+            for(let x=0,i=4*y*w;x<w;x++,i+=4){
+              let halo=0;
+              if(sunEye.z<-.25&&day>.05){
+                const dist=((x-solarX)**2+(y-solarY)**2)/(focal*focal);
+                halo=dist<.0001?500:day*108/(1+dist*42);
+              }
+              pixels[i]=r+halo;pixels[i+1]=g+halo*.78;pixels[i+2]=b+halo*.43;
+            }
+          }
+          if(nightAmount>.1)for(let i=0;i<starPositions.length;i+=3){
+            point.fromArray(starPositions,i).applyMatrix4(view);
+            if(point.z>=0)continue;
+            const x=Math.round(cx-focal*point.x/point.z),y=Math.round(cy+focal*point.y/point.z);
+            if(x<0||x>=w||y<0||y>=h||seaQ[y])continue;
+            const j=(x+w*y)*4;
+            const brightness=(83+92*wearSample(i))*nightAmount**3;
+            pixels[j]+=brightness;pixels[j+1]+=brightness;pixels[j+2]+=brightness;
+          }
+        }
+        function reflections(){
+          const m=camera.matrixWorld.elements;
+          if(!mirror||mw!==Math.ceil(w/2)||mh!==Math.ceil(h/2)){
+            mw=Math.ceil(w/2);mh=Math.ceil(h/2);
+            mirror=new Uint8ClampedArray(mw*mh*4);mirrorZ=new Float32Array(mw*mh);
+          }
+          mirrorZ.fill(0);
+          for(let y=0;y<h;y++){
+            const sea=Math.fround(seaQ[y]),elev=(cy-y)*m[5]/focal-m[9];
+            for(let x=0,i=y*w;x<w;x++,i++){
+              const q=depth[i];
+              if(q<=sea)continue;
+              const dy=2*(camera.position.y*q+elev),scale=1/(1+dy*m[9]);
+              if(scale<=0)continue;
+              const ry=Math.floor((cy+(y-cy+focal*dy*m[5])*scale)*.5);
+              if(ry<0||ry>=mh)continue;
+              const rx=Math.floor((cx+(x-cx)*scale)*.5);
+              if(rx<0||rx>=mw)continue;
+              const j=ry*mw+rx;
+              if(mirrorZ[j]>=q*scale)continue;
+              mirrorZ[j]=q*scale;
+              mirror[4*j]=pixels[4*i];mirror[4*j+1]=pixels[4*i+1];mirror[4*j+2]=pixels[4*i+2];
+            }
+          }
+        }
+        function ocean(){
+          const t=simulationTime,m=camera.matrixWorld.elements;
+          glint.copy(sunDirection);glint.y*=-1;glint.transformDirection(view);
+          const sx=cx-focal*glint.x/glint.z,sy=cy+focal*glint.y/glint.z;
+          reflections();
+          for(let y=0;y<h;y++){
+            const q=seaQ[y];
+            if(!q)continue;
+            const haze=1/(1+q*q*1350000),facing=Math.min(1,q*camera.position.y);
+            const shade=(1-facing)**3,twilight=warm*day*shade;
+            const red=4+day*(6+shade*65)+twilight*105,green=21+day*(59+shade*66)+twilight*23,blue=37+day*(53+shade*53);
+            const r=red+(fogR-red)*haze,g=green+(fogG-green)*haze,b=blue+(fogB-blue)*haze;
+            const d=Math.fround(q),magnitude=(1-haze)*(.52+shade*.29);
+            const step=3.4/(q*focal),du=m[0]*step,dv=m[2]*step;
+            let u=3.4*camera.position.x+step*(m[4]*(cy-y)-m[8]*focal-cx*m[0]);
+            let v=3.4*camera.position.z+step*(m[6]*(cy-y)-m[10]*focal-cx*m[2]);
+            const highlight=glint.z<-.25&&day>.15&&Math.abs(sy-y)<focal*.48;
+            for(let x=0,i=y*w;x<w;x++,i++,u+=du,v+=dv){
+              if(depth[i]!==d)continue;
+              const k=(((v+t*4)&255)*256+((u-t*3)&255))*4;
+              const j=(((v*.29-t*1.6)&255)*256+((u*.29-t*2)&255))*4;
+              const chop=(normals[k]+normals[j+1]-255)/50;
+              let sparkle=chop*5*day*(1-haze);
+              if(highlight){
+                const z=((x-sx)**2+(.38*(y-sy))**2)/(focal*focal);
+                sparkle+=day*(38+190*Math.max(0,chop-1.05))/(1+z*290);
+              }
+              let R=r+sparkle,G=g+sparkle*.96,B=b+sparkle*.84;
+              const ry=Math.max(0,Math.min(mh-1,(y*.5+chop*1.3)|0));
+              const id=ry*mw+(x>>1);
+              if(mirrorZ[id]){
+                R+=(mirror[4*id]*.76-R)*magnitude;
+                G+=(mirror[4*id+1]*.82-G)*magnitude;
+                B+=(mirror[4*id+2]*.85-B)*magnitude;
+              }
+              pixels[4*i]=R;pixels[4*i+1]=G;pixels[4*i+2]=B;
+            }
+          }
+        }
+        const moving=[];
+        function draw(){
+          scene.updateMatrixWorld();camera.updateMatrixWorld();
+          focal=h*.5*camera.projectionMatrix.elements[5];
+          view.copy(camera.matrixWorldInverse);
+          const changed=revision!==reflectionRevision||!view.equals(previousView);
+          if(!changed&&(paused||fixedTime))return;
+          metrics.triangles=metrics.drawCalls=0;
+          day=1-nightAmount;warm=1-THREE.MathUtils.smoothstep(sunDirection.y,.02,.5);
+          sunEye.copy(sunDirection).transformDirection(view);upEye.set(0,1,0).transformDirection(view);
+          if(changed)background();
+          moving.length=transparent.length=0;beamPaint.opacity=nightAmount*.09;
+          scene.traverseVisible(mesh=>{
+            if(!mesh.isMesh||(mesh.material.isShaderMaterial&&mesh.material!==beamMaterial)||mesh===water||!mesh.material.visible)return;
+            if(mesh.material.transparent){transparent.push(mesh);return;}
+            if(mesh.parent===ship||mesh.parent===tug||mesh.parent===pilot||mesh.instanceMatrix?.version) moving.push(mesh);
+            else if(changed)drawMesh(mesh);
+          });
+          if(changed){
+            revision=reflectionRevision;previousView.copy(view);
+            staticColor.set(pixels);staticZ.set(depth);
+          }else{pixels.set(staticColor);depth.set(staticZ);}
+          for(const mesh of moving)drawMesh(mesh);
+          ocean();
+          for(const mesh of transparent)drawMesh(mesh);
+          ctx.putImageData(frame,0,0);
+        }
+        return {draw,resize};
+      }
+
     } catch(error) { fail(error, startupStage); }
   </script>
 </body>
