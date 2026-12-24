@@ -1558,13 +1558,13 @@
         }]));
         const animated=[],patches=new Map(),previousTime={value:0};
         function track(mesh){
-          let mat=mesh.material;
-          if(!mat)return;
+          const source=mesh.material;
+          if(!source)return;
+          let mat=source;
           const group=groups.get(mesh.parent);
           // Ship container LOD batches reorder slots. Their rigid parent carries motion.
           const dynamic=mesh.isInstancedMesh&&!group&&!mat.transparent&&mesh.instanceMatrix.version>0;
           if(group||dynamic){
-            const source=mat;
             if(!group?.materials.has(source)){
               mat=source.clone();
               mat.onBeforeCompile=source.onBeforeCompile;
@@ -1582,7 +1582,7 @@
             mesh.geometry=geometry;
             animated.push({mesh,previous});
           }
-          patches.set(mat,{group,dynamic});
+          patches.set(mat,{group,dynamic,source});
         }
         function patchMotion(mat,{group,dynamic}){
           const ocean=mat===waters.high.material||mat===waters.low.material;
@@ -1723,11 +1723,10 @@
         return {
           enabled:true,needsSwap:false,
           syncLighting(){
-            for(const state of groups.values()){
-              for(const [source,mat] of state.materials){
-                mat.emissive.copy(source.emissive);
-                mat.emissiveIntensity=source.emissiveIntensity;
-              }
+            for(const [mat,{source}] of patches){
+              if(mat===source)continue;
+              mat.emissive.copy(source.emissive);
+              mat.emissiveIntensity=source.emissiveIntensity;
             }
           },
           setSize(w,h){
