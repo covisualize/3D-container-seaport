@@ -236,7 +236,7 @@
       const modules = Promise.all([
         import('three'), import('three/addons/controls/OrbitControls.js'),
         software?{}:Promise.all([import('three/addons/objects/Water.js'), import('three/addons/objects/Sky.js'),
-        import('three/addons/postprocessing/EffectComposer.js'), import('three/addons/postprocessing/RenderPass.js'),
+        import('three/addons/postprocessing/EffectComposer.js'), import('three/addons/postprocessing/Pass.js'), import('three/addons/postprocessing/RenderPass.js'),
         import('three/addons/postprocessing/UnrealBloomPass.js'), import('three/addons/postprocessing/OutputPass.js'),
         import('three/addons/postprocessing/ShaderPass.js'), import('three/addons/shaders/FXAAShader.js')])
           .then(addons=>Object.assign({},...addons))
@@ -253,8 +253,8 @@
       await requestGraphics();
       startupStage='download';
       const [THREE,{OrbitControls},gpu]=await loadEngine();
-      const {Water,Sky,EffectComposer,RenderPass,UnrealBloomPass,OutputPass,ShaderPass,FXAAShader}=gpu;
-      let maxSide=2048,supportsHDR=false,canSampleHDR=false;
+      const {Water,Sky,FullScreenQuad,EffectComposer,RenderPass,UnrealBloomPass,OutputPass,ShaderPass,FXAAShader}=gpu;
+      let maxSide=2048,supportsHDR=false;
       if(!software)try{
         startupStage='Three.js renderer';
         if(gl.isContextLost())throw Error('Context lost during startup');
@@ -266,8 +266,7 @@
         Object.assign(gpuReport,{maxSide,attributes:gl.getContextAttributes(),version:gl.getParameter(gl.VERSION)});
         startupStage='GPU capabilities';
         supportsHDR=renderer.extensions.has('EXT_color_buffer_float')||renderer.extensions.has('EXT_color_buffer_half_float');
-        canSampleHDR=supportsHDR&&!safeMode&&gl.getInternalformatParameter(gl.RENDERBUFFER,gl.RGBA16F,gl.SAMPLES)?.includes(2);
-        Object.assign(gpuReport,{supportsHDR,canSampleHDR});
+        gpuReport.supportsHDR=supportsHDR;
         renderer.outputColorSpace=THREE.SRGBColorSpace;
         renderer.toneMapping=THREE.ACESFilmicToneMapping;
         renderer.shadowMap.enabled=!compatibilityRequested;
@@ -348,11 +347,11 @@
       function canvasTexture(width, height, paint, color = true) {
         const c = document.createElement('canvas'); c.width = width; c.height = height;
         // Keep procedural source pixels CPU-readable on phones, even after a GPU reset.
-        const ctx = c.getContext('2d',{willReadFrequently:safeMode}); paint(ctx, width, height);
+        const ctx = c.getContext('2d',{willReadFrequently:true}); paint(ctx, width, height);
         let source=c;
         if((compatibilityRequested||software)&&Math.max(width,height)>512){
           source=document.createElement('canvas');source.width=width/2;source.height=height/2;
-          source.getContext('2d',{willReadFrequently:safeMode}).drawImage(c,0,0,source.width,source.height);
+          source.getContext('2d',{willReadFrequently:true}).drawImage(c,0,0,source.width,source.height);
           c.width=c.height=1;
         }
         const texture = new THREE.CanvasTexture(source);
@@ -443,7 +442,10 @@
         sky.material.uniforms.mieDirectionalG.value=.82;
         sky.material.uniforms.sunPosition.value.copy(sunDirection);
         if(!compatibilityRequested)scene.add(sky);else scene.background=scene.fog.color;
-        const environmentSky = sky.clone(); environmentScene.add(environmentSky);
+        // Capture the live HDR sky, including clouds, marine haze and twilight.
+        const probeSky=new THREE.Mesh(sky.geometry,sky.material);
+        probeSky.scale.copy(sky.scale);
+        environmentScene.add(probeSky);
       }
       let pmrem=null,environment;
       if(supportsHDR&&!safeMode)try{pmrem=new THREE.PMREMGenerator(renderer);}
@@ -510,10 +512,10 @@
               vec2 chop=vec2(sin(worldPosition.x*.29+worldPosition.z*.76+time*1.65),cos(worldPosition.z*.42-worldPosition.x*.53+time*1.33));
               vec2 slope=-field.yz*swellDetail+noise.xy*rippleDetail+chop*(.013+.019*noise.x)/(1.+dot(footprint,footprint)*.06);
               vec3 surfaceNormal=normalize(vec3(slope.x,1.0,slope.y));`)
-            .replace('float rf0 = 0.3;', 'float rf0 = 0.055;')
+            .replace('float rf0 = 0.3;', 'float rf0 = 0.02037;')
             .replace('sunColor * diffuseLight * 0.3','waterColor * (0.32 + diffuseLight * 0.5)')
             .replace('sunLight( surfaceNormal, eyeDirection, 100.0, 2.0, 0.5','sunLight( surfaceNormal, eyeDirection, 320.0, 1.1, 0.5')
-            .replace('vec3( 0.1 ) + reflectionSample * 0.9 + reflectionSample * specularLight','reflectionSample * 0.90 + waterColor * 0.10 + specularLight * 0.35')
+            .replace('vec3( 0.1 ) + reflectionSample * 0.9 + reflectionSample * specularLight','reflectionSample + specularLight * 0.35')
             .replace('vec3 outgoingLight = albedo;',`float coastal=exp(-abs(worldPosition.x-60.0)*.045)*step(abs(worldPosition.z),310.0);
               float channel=smoothstep(0.,1.,.48+.23*sin(worldPosition.x*.032+worldPosition.z*.017)+.24*cos(worldPosition.z*.046+noise.x));
               float contact=exp(-max(0.,abs(worldPosition.x-34.)-19.)*.25)*(1.-smoothstep(120.,165.,abs(worldPosition.z-8.)));
@@ -1540,20 +1542,282 @@
         syncSimulationVisuals();
       }
 
+      // Store screen motion and both view depths alongside linear colour in one draw.
+      // Static geometry reuses its clip position. Rigid groups and animated batches
+      // need their previous transforms, including motion relative to a moving camera.
+      function temporalPipeline(){
+        const frame=new THREE.WebGLRenderTarget(1,1,{type:THREE.HalfFloatType,count:2});
+        const motion=frame.textures[1];
+        motion.minFilter=motion.magFilter=THREE.NearestFilter;
+        const history=Array.from({length:2},()=>new THREE.WebGLRenderTarget(1,1,{
+          type:THREE.HalfFloatType,depthBuffer:false
+        }));
+        const previousVP=new THREE.Matrix4(),currentVP=new THREE.Matrix4(),clipToPrevious=new THREE.Matrix4();
+        const groups=new Map([ship,tug,pilot].map(group=>[group,{
+          world:new THREE.Matrix4(),projection:new THREE.Matrix4(),materials:new Map()
+        }]));
+        const animated=[],patches=new Map(),previousTime={value:0};
+        function track(mesh){
+          let mat=mesh.material;
+          if(!mat)return;
+          const group=groups.get(mesh.parent);
+          // Ship container LOD batches reorder slots. Their rigid parent carries motion.
+          const dynamic=mesh.isInstancedMesh&&!group&&!mat.transparent&&mesh.instanceMatrix.version>0;
+          if(group||dynamic){
+            const source=mat;
+            if(!group?.materials.has(source)){
+              mat=source.clone();
+              mat.onBeforeCompile=source.onBeforeCompile;
+              if(group)group.materials.set(source,mat);
+            }else mat=group.materials.get(source);
+            mesh.material=mat;
+          }
+          if(dynamic){
+            const previous=mesh.instanceMatrix.clone().setUsage(THREE.DynamicDrawUsage);
+            // Share immutable vertex/index buffers, isolate per-batch attributes.
+            const base=mesh.geometry,geometry=new THREE.BufferGeometry();
+            geometry.index=base.index;
+            geometry.attributes={...base.attributes,previousInstance:previous};
+            geometry.groups=base.groups;
+            mesh.geometry=geometry;
+            animated.push({mesh,previous});
+          }
+          patches.set(mat,{group,dynamic});
+        }
+        function patchMotion(mat,{group,dynamic}){
+          const ocean=mat===waters.high.material||mat===waters.low.material;
+          const compile=mat.onBeforeCompile,key=mat.customProgramCacheKey();
+          mat.customProgramCacheKey=()=>key+'-motion-'+(dynamic?'instance':group?'group':'camera');
+          mat.onBeforeCompile=(shader,renderer)=>{
+            compile.call(mat,shader,renderer);
+            const previousPosition=dynamic?'modelMatrix * previousInstance * vec4(position,1.)':
+              group?'modelMatrix * localPoint':ocean?'oldWave':'gl_Position';
+            shader.uniforms.previousTransform={value:group?.projection??(dynamic||ocean?previousVP:clipToPrevious)};
+            if(ocean)shader.uniforms.previousTime=previousTime;
+            shader.vertexShader=`
+              uniform mat4 previousTransform;
+              ${ocean?'uniform float previousTime;':''}
+              ${dynamic?'attribute mat4 previousInstance;':''}
+              varying vec4 oldClip;
+              varying vec4 newClip;
+              #define main surfaceMain
+              ${shader.vertexShader}
+              #undef main
+              void main(){
+                surfaceMain();
+                vec4 localPoint=vec4(position,1.);
+                #ifdef USE_INSTANCING
+                  localPoint=instanceMatrix*localPoint;
+                #endif
+                ${ocean?`
+                  vec4 oldWave=modelMatrix*localPoint;
+                  oldWave.y+=seaField(oldWave.xz,previousTime).x;`:''}
+                newClip=gl_Position;
+                oldClip=previousTransform * ${previousPosition};
+              }`;
+            shader.fragmentShader=`
+              layout(location=1) out highp vec4 velocityDepth;
+              varying vec4 oldClip;
+              varying vec4 newClip;
+              #define main surfaceMain
+              ${shader.fragmentShader}
+              #undef main
+              void main(){
+                surfaceMain();
+                vec2 velocity=.5*(newClip.xy/newClip.w-oldClip.xy/max(.01,oldClip.w));
+                velocityDepth=${mat.transparent?'vec4(0.)':'vec4(clamp(velocity,-1.,1.),newClip.w,oldClip.w)'};
+              }`;
+          };
+          mat.needsUpdate=true;
+        }
+        const texel=new THREE.Vector2(),jitter=new THREE.Vector2(),previousJitter=new THREE.Vector2();
+        const uniforms={
+          currentImage:{value:frame.texture},velocityDepthMap:{value:motion},
+          historyImage:{value:null},texel:{value:texel},jitterDelta:{value:new THREE.Vector2()},
+          valid:{value:false},historyWeight:{value:0},phase:{value:0},focalPixels:{value:1},shutter:{value:0}
+        };
+        function screenPass(fragment){
+          return new FullScreenQuad(new THREE.ShaderMaterial({
+            depthWrite:false,depthTest:false,uniforms,
+            vertexShader:`varying vec2 vUv;
+              void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}`,
+            fragmentShader:`
+              varying vec2 vUv;
+              uniform sampler2D currentImage,velocityDepthMap,historyImage;
+              uniform vec2 texel,jitterDelta;
+              uniform float phase,focalPixels,shutter,historyWeight;
+              uniform bool valid;
+              ${fragment}`
+          }));
+        }
+        const resolve=screenPass(`
+          float horizon(vec2 offset,float z,float radius){
+            float dz=z-texture2D(velocityDepthMap,vUv+offset).z;
+            float span=length(offset/texel)*z/focalPixels;
+            return dz*inversesqrt(span*span+dz*dz+.0001)
+              *(1.-smoothstep(radius*.35,radius,abs(dz)));
+          }
+          // Opposed horizon pairs cancel sloping planes. Rotate the pattern over time.
+          float contact(float z){
+            if(z<.1||z>1100.)return 1.;
+            float radius=clamp(.036*z,1.2,9.);
+            float pixels=clamp(radius*focalPixels/z,2.,24.);
+            float angle=phase+6.283*fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711,.00584))));
+            vec2 axis=vec2(cos(angle),sin(angle));
+            float occlusion=0.;
+            for(int i=0;i<4;i++){
+              vec2 offset=axis*texel*(1.+pixels*(.12+.22*float(i)));
+              occlusion+=max(0.,horizon(offset,z,radius)+horizon(-offset,z,radius)-.15);
+              axis=mat2(.707,.707,-.707,.707)*axis;
+            }
+            return 1.-min(.46,occlusion*.115)*(1.-smoothstep(650.,1100.,z));
+          }
+          void main(){
+            vec4 mv=texture2D(velocityDepthMap,vUv);
+            vec3 rgb=texture2D(currentImage,vUv).rgb;
+            float ao=contact(mv.z);
+            // History is resolved on the pixel grid. Reproject physical motion only.
+            vec2 velocity=mv.xy-jitterDelta;
+            float speed=length(velocity/texel);
+            vec2 uv=vUv-velocity;
+            vec3 result=rgb*ao;
+            if(valid && mv.w>0. && all(greaterThan(uv,vec2(0.))) && all(lessThan(uv,vec2(1.)))){
+              vec4 old=texture2D(historyImage,uv);
+              float confidence=1.-smoothstep(.006,.035,abs(old.a-mv.w)/mv.w)*smoothstep(.05,.6,speed);
+              vec3 lo=rgb,hi=rgb;
+              for(int i=0;i<4;i++){
+                vec2 stepUV=i<2?vec2(texel.x,0.):vec2(0.,texel.y);
+                vec3 sampleRGB=texture2D(currentImage,vUv+stepUV*(i%2==0?1.:-1.)).rgb;
+                lo=min(lo,sampleRGB);
+                hi=max(hi,sampleRGB);
+              }
+              float weight=min(historyWeight,mix(.89,.6,smoothstep(.5,14.,speed)))*confidence;
+              result=mix(result,clamp(old.rgb,lo*min(ao,.92),hi),weight);
+            }
+            gl_FragColor=vec4(result,mv.z);
+          }`);
+        // Blur after temporal accumulation so the shutter never feeds back into history.
+        const blur=screenPass(`
+          void main(){
+            vec4 center=texture2D(historyImage,vUv);
+            vec2 travel=(texture2D(velocityDepthMap,vUv).xy-jitterDelta)*shutter;
+            float pixels=length(travel/texel);
+            vec3 sum=center.rgb;
+            float total=1.;
+            if(pixels>1.){
+              travel*=min(1.,12./pixels);
+              for(int i=-2;i<=2;i++){
+                if(i==0)continue;
+                vec4 tap=texture2D(historyImage,vUv+float(i)*.25*travel);
+                float w=1.-smoothstep(.015,.075,abs(tap.a-center.a)/max(.1,center.a));
+                total+=w;
+                sum+=w*tap.rgb;
+              }
+            }
+            gl_FragColor=vec4(sum/total,1.);
+          }`);
+        const offsets=[[.5,1/3],[.25,2/3],[.75,1/9],[.125,4/9],[.625,7/9],[.375,2/9],[.875,5/9],[.0625,8/9]];
+        let sample=0,revision=-1,lastMode,initialized=false;
+        const lastPosition=new THREE.Vector3(),lastRotation=new THREE.Quaternion();
+        const projection=new THREE.Matrix4(),inverse=new THREE.Matrix4();
+        return {
+          enabled:true,needsSwap:false,
+          syncLighting(){
+            for(const state of groups.values()){
+              for(const [source,mat] of state.materials){
+                mat.emissive.copy(source.emissive);
+                mat.emissiveIntensity=source.emissiveIntensity;
+              }
+            }
+          },
+          setSize(w,h){
+            sample=0;
+            if(!this.enabled)w=h=1;
+            frame.setSize(w,h);
+            for(const buffer of history)buffer.setSize(w,h);
+            texel.set(1/w,1/h);
+          },
+          render(renderer,write,read,dt){
+            // Physics has populated the moving instance buffers before the first draw.
+            if(!initialized){
+              scene.traverse(track);
+              for(const [mat,state] of patches)patchMotion(mat,state);
+              initialized=true;
+            }
+            camera.updateMatrixWorld();
+            if(revision!==reflectionRevision||lastMode!==cameraMode||
+              lastPosition.distanceTo(camera.position)>30||lastRotation.angleTo(camera.quaternion)>.25)sample=0;
+            revision=reflectionRevision;
+            lastMode=cameraMode;
+            lastPosition.copy(camera.position);
+            lastRotation.copy(camera.quaternion);
+            const offset=offsets[sample%offsets.length];
+            jitter.set((offset[0]-.5)*texel.x,(offset[1]-.5)*texel.y);
+            projection.copy(camera.projectionMatrix);
+            camera.projectionMatrix.elements[8]-=2*jitter.x;
+            camera.projectionMatrix.elements[9]-=2*jitter.y;
+            camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+            currentVP.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
+            if(!sample){
+              previousVP.copy(currentVP);
+              previousTime.value=simulationTime;
+            }
+            clipToPrevious.multiplyMatrices(previousVP,inverse.copy(currentVP).invert());
+            for(const [group,state] of groups){
+              group.updateMatrixWorld();
+              if(!sample)state.world.copy(group.matrixWorld);
+              state.projection.multiplyMatrices(previousVP,state.world).multiply(inverse.copy(group.matrixWorld).invert());
+              state.world.copy(group.matrixWorld);
+            }
+            try{
+              renderer.setRenderTarget(frame);
+              renderer.render(scene,camera);
+            }finally{
+              camera.projectionMatrix.copy(projection);
+              camera.projectionMatrixInverse.copy(projection).invert();
+            }
+            uniforms.valid.value=sample>0;
+            uniforms.historyWeight.value=sample/(sample+1);
+            uniforms.jitterDelta.value.subVectors(jitter,previousJitter);
+            uniforms.phase.value=sample%8*.39;
+            uniforms.focalPixels.value=projection.elements[5]*frame.height*.5;
+            uniforms.shutter.value=sample&&!shotMode?Math.min(.5,.008/Math.max(dt,.001)):0;
+            uniforms.historyImage.value=history[1].texture;
+            renderer.setRenderTarget(history[0]);
+            resolve.render(renderer);
+            uniforms.historyImage.value=history[0].texture;
+            renderer.setRenderTarget(read);
+            blur.render(renderer);
+            history.reverse();
+            previousVP.copy(currentVP);
+            previousJitter.copy(jitter);
+            previousTime.value=simulationTime;
+            for(const {mesh,previous} of animated){
+              previous.array.set(mesh.instanceMatrix.array);
+              previous.needsUpdate=true;
+            }
+            sample++;
+          }
+        };
+      }
+
       // Create GPU-only passes only for the full WebGL path.
-      let composer=null,bloom=null,edgeAA=null,raster=null;
+      let temporal=null,basePass=null,composer=null,bloom=null,edgeAA=null,raster=null;
       if(!software&&!compatibilityRequested)try{
         const target=new THREE.WebGLRenderTarget(1,1,{type:supportsHDR&&!safeMode?THREE.HalfFloatType:THREE.UnsignedByteType});
         composer=new EffectComposer(renderer,target);
-        composer.addPass(new RenderPass(scene,camera));
+        basePass=new RenderPass(scene,camera);
+        composer.addPass(basePass);
         if(supportsHDR&&!safeMode){
+          temporal=temporalPipeline();
+          composer.addPass(temporal);
           bloom=new UnrealBloomPass(new THREE.Vector2(1,1),.13,.5,1.25);
           composer.addPass(bloom);
         }
         composer.addPass(new OutputPass());
         edgeAA=new ShaderPass(FXAAShader);composer.addPass(edgeAA);
       }catch(error){
-        pmrem=composer=edgeAA=bloom=null;
+        pmrem=composer=temporal=basePass=edgeAA=bloom=null;
         switchToCPU('Post-processing',error);
       }
       const qualitySelect=document.querySelector('#quality');
@@ -1564,7 +1828,7 @@
         checkGPU=true;
         const w=Math.max(1,innerWidth),h=Math.max(1,innerHeight);
         const high=quality==='high';
-        const pixels=software?(high?520000:240000):compatibilityRequested?340000:safeMode?(high?1250000:620000):3200000;
+        const pixels=software?(high?520000:240000):compatibilityRequested?340000:safeMode?(high?1250000:620000):(high?2400000:1350000);
         const limit=high?(safeMode?1.5:1.65):1;
         const ratio=budgetScale*Math.min(devicePixelRatio,limit,(software?2048:maxSide)/Math.max(w,h),Math.sqrt(pixels/(w*h)));
         if(software){
@@ -1591,11 +1855,8 @@
         if(!software){
           if(bloom)bloom.enabled=value==='high';
           if(composer){
-            const samples=value==='high'&&canSampleHDR?2:0;
-            edgeAA.enabled=samples===0;
-            for(const target of [composer.renderTarget1,composer.renderTarget2]){
-              if(target.samples!==samples){target.samples=samples;target.dispose();}
-            }
+            if(temporal)temporal.enabled=value==='high';
+            basePass.enabled=edgeAA.enabled=!temporal?.enabled;
           }
           const resolution=value==='high'?(safeMode?1024:2048):(safeMode?512:1024);
           sun.shadow.mapSize.set(resolution,resolution);
@@ -1629,7 +1890,7 @@
           vec2 cp=skyDir.xz/(max(skyDir.y,.03)+.3)*3.0;
           float wisps=cloudNoise(cp)*.6+cloudNoise(cp*2.7)*.27+cloudNoise(cp*6.1)*.13;
           float cloud=smoothstep(.54,.78,wisps)*smoothstep(.02,.25,skyDir.y)*.52;
-          gl_FragColor.rgb=mix(gl_FragColor.rgb,vec3(1.15,1.2,1.2),cloud);
+          gl_FragColor.rgb=mix(gl_FragColor.rgb,mix(horizonHaze,vec3(1.15,1.2,1.2),smoothstep(.02,.34,vSunDirection.y)),cloud);
           float elevation=max(direction.y,0.0);
           float horizon = pow(1.0-elevation,3.0);
           float blueLight=smoothstep(.01,.24,elevation)*smoothstep(.04,.48,vSunDirection.y);
@@ -1638,6 +1899,7 @@
           // The far sea fades to this same linear fog colour. Keep the solar disk visible.
           float marineLayer=1.0-smoothstep(.012,.105,elevation);
           gl_FragColor.rgb=mix(gl_FragColor.rgb,horizonHaze,marineLayer*(1.0-sundisk));
+          gl_FragColor.rgb=mix(gl_FragColor.rgb,horizonHaze*vec3(.18,.23,.25),smoothstep(.0,.25,-direction.y));
           #include <tonemapping_fragment>`);
         sky.material.needsUpdate=true;
       }
@@ -1680,10 +1942,88 @@
       const beacon=new THREE.SpotLight(0xffe9b0,0,270,.10,.6,1.5);beacon.position.set(0,0,0);beacon.target.position.set(0,-9,230);lighthouseBeam.add(beacon,beacon.target);
       const dayFog=new THREE.Color(0xb8ced3),twilightFog=new THREE.Color(0xbe9385),nightFog=new THREE.Color(0x101e33);
       const warmSun=new THREE.Color(0xff9c53),whiteSun=new THREE.Color(0xfff3d9);
+      // Derive tangent normals and microsurface variation from the same relief.
+      // Keep these maps in linear space and independent of the simulation RNG.
+      function surfaceMaps(source, strength, repeat=1){
+        const w=source?.image.width??256,h=source?.image.height??256;
+        const pixels=source?.image.getContext('2d').getImageData(0,0,w,h).data;
+        const height=new Float32Array(w*h);
+        let seed=731;
+        for(let i=0;i<height.length;i++){
+          seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+          height[i]=(pixels?pixels[i*4]/255:.5)+(seed/4294967296-.5)*(pixels ? .045 : .36);
+        }
+        const normals=new Uint8Array(w*h*4),roughness=new Uint8Array(w*h*4);
+        for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+          const i=y*w+x;
+          const dx=(height[y*w+(x+w-1)%w]-height[y*w+(x+1)%w])*strength;
+          const dy=(height[((y+1)%h)*w+x]-height[((y+h-1)%h)*w+x])*strength;
+          const scale=127/Math.sqrt(1+dx*dx+dy*dy);
+          normals[i*4]=128+dx*scale;
+          normals[i*4+1]=128+dy*scale;
+          normals[i*4+2]=128+scale;
+          normals[i*4+3]=255;
+          roughness[i*4+1]=THREE.MathUtils.clamp(254-height[i]*64+Math.abs(dx+dy)*32,165,255);
+          roughness[i*4+3]=255;
+        }
+        function map(data){
+          const t=new THREE.DataTexture(data,w,h);
+          t.flipY=true;
+          t.wrapS=t.wrapT=THREE.RepeatWrapping;
+          t.repeat.set(repeat,repeat);
+          if(source)t.repeat.copy(source.repeat);
+          t.magFilter=THREE.LinearFilter;
+          t.minFilter=THREE.LinearMipmapLinearFilter;
+          t.generateMipmaps=true;
+          t.anisotropy=Math.min(4,anisotropy);
+          t.needsUpdate=true;
+          return t;
+        }
+        return {normalMap:map(normals),roughnessMap:map(roughness)};
+      }
+      function finishSurfaces(){
+        const painted=surfaceMaps(null,.28),masonry=surfaceMaps(null,.84,3);
+        const relief=new Map([[containerBump,surfaceMaps(containerBump,1.65)]]);
+        const finished=new Set();
+        scene.traverse(mesh=>{
+          const mat=mesh.material;
+          if(!mat?.isMeshStandardMaterial)return;
+          const geometry=mesh.geometry;
+          if(!geometry.attributes.uv){
+            const p=geometry.attributes.position,uv=new THREE.BufferAttribute(new Float32Array(p.count*2),2);
+            const scale=geometry===deckGeo ? .05 : 6;
+            for(let i=0;i<p.count;i++)uv.setXY(i,p.getX(i)*scale,p.getZ(i)*scale);
+            geometry.setAttribute('uv',uv);
+          }
+          if(finished.has(mat))return;
+          finished.add(mat);
+          const source=mat.bumpMap;
+          if(source&&!relief.has(source))relief.set(source,surfaceMaps(source,source===hullPatina ? .55 : 1.25));
+          Object.assign(mat,relief.get(source)??(mat.metalness>0||mat.roughness<.85?painted:masonry));
+          mat.bumpMap=null;
+          if(mat===glass){
+            mat.normalScale.setScalar(.12);
+            mat.roughness=.17;
+            mat.metalness=0;
+          }
+          mat.onBeforeCompile=shader=>{
+            shader.vertexShader='varying float surfaceHeight;\n'+shader.vertexShader.replace('#include <project_vertex>',`
+              #include <project_vertex>
+              surfaceHeight=cameraPosition.y+dot(mvPosition.xyz,viewMatrix[1].xyz);`);
+            shader.fragmentShader='varying float surfaceHeight;\n'+shader.fragmentShader.replace('#include <fog_fragment>',`
+              #ifdef USE_FOG
+                float mist=exp(-max(0.,surfaceHeight+cameraPosition.y)*.007);
+                float opticalDepth=length(vViewPosition)*fogDensity*(.66+.56*mist);
+                gl_FragColor.rgb=mix(gl_FragColor.rgb,fogColor,1.-exp(-opticalDepth*(.28+opticalDepth)));
+              #endif`);
+          };
+        });
+      }
+      if(!software&&!compatibilityRequested)finishSurfaces();
       function refreshEnvironment(){
         if(!pmrem)return;
         try{
-          const next=pmrem.fromScene(environmentScene,.04,.1,20000);
+          const next=pmrem.fromScene(environmentScene,.015,.1,20000);
           environment?.dispose();
           environment=next;scene.environment=next.texture;
           reflectionRevision++;
@@ -1710,9 +2050,9 @@
         }
         sun.position.copy(sunDirection).multiplyScalar(750).add(sun.target.position);
         sun.color.copy(whiteSun).lerp(warmSun,warmth);
-        sun.intensity=3.5*daylight*Math.max(.08,Math.sin(altitude));
+        sun.intensity=3.95*daylight*Math.max(.08,Math.sin(altitude));
         // A cool ambient floor keeps the port explorable after sunset.
-        hemisphere.intensity=THREE.MathUtils.lerp(pmrem ? .5 : 1.02,pmrem ? 1.1 : 2.45,daylight);
+        hemisphere.intensity=THREE.MathUtils.lerp(pmrem ? .5 : 1.02,pmrem ? .78 : 2.45,daylight);
         moonFill.intensity=nightAmount*.55;
         hemisphere.color.set(0xddeff5).lerp(new THREE.Color(0x6689b5),nightAmount);
         scene.environmentIntensity=THREE.MathUtils.lerp(.32,.8,daylight);
@@ -1721,6 +2061,7 @@
         if(renderer)renderer.toneMappingExposure=THREE.MathUtils.lerp(1.1,.8,daylight);
         glass.emissive.set(0xffc578);glass.emissiveIntensity=nightAmount*1.3;
         lampMaterial.emissiveIntensity=nightAmount*5;
+        temporal?.syncLighting();
         poolMaterial.opacity=nightAmount*.45;starMaterial.opacity=nightAmount*.65;foamMat.opacity=THREE.MathUtils.lerp(.2,.62,daylight);
         if (bloom) bloom.strength=THREE.MathUtils.lerp(.13,.28,nightAmount);
         for(const sea of Object.values(waters)){
@@ -1959,16 +2300,18 @@
       scene.traverse(object=>{if(object.isMesh){object.updateMatrix();object.matrixAutoUpdate=false;}});
       for(const sea of Object.values(waters)){
         const reflect=sea.onBeforeRender;
-        const lastView=new THREE.Matrix4(),lastProjection=new THREE.Matrix4();
+        const lastView=new THREE.Matrix4();
         let reflectedRevision=-1;
         sea.onBeforeRender=function(activeRenderer,activeScene,viewCamera){
-          // Skip alternate frames only while both the camera and lighting are steady.
-          const unchanged=reflectedRevision===reflectionRevision &&
-            lastView.equals(viewCamera.matrixWorld) && lastProjection.equals(viewCamera.projectionMatrix);
-          if(quality==='low'&&unchanged&&frameCount%(safeMode?4:2)!==0)return;
-          reflect.call(this,activeRenderer,activeScene,viewCamera);
+          // Projection changes invalidate reflectionRevision. Ignore subpixel TAA jitter.
+          const unchanged=reflectedRevision===reflectionRevision&&lastView.equals(viewCamera.matrixWorld);
+          if(unchanged&&(paused||fixedTime||frameCount%(safeMode?4:2)!==0))return;
+          const elements=viewCamera.projectionMatrix.elements;
+          const x=elements[8],y=elements[9];
+          elements[8]=elements[9]=0;
+          try{reflect.call(this,activeRenderer,activeScene,viewCamera);}
+          finally{elements[8]=x;elements[9]=y;}
           lastView.copy(viewCamera.matrixWorld);
-          lastProjection.copy(viewCamera.projectionMatrix);
           reflectedRevision=reflectionRevision;
         };
       }
@@ -1989,7 +2332,7 @@
         if(software)return;
         switchToCPU(stage,error);
         clearTimeout(environmentTimer);
-        pmrem=environment=scene.environment=composer=edgeAA=bloom=null;
+        pmrem=environment=scene.environment=composer=temporal=basePass=edgeAA=bloom=null;
         budgetScale=1;frameWindow=windowTime=0;
         setQuality(initialQuality());
         setTimeOfDay(timeOfDay,false);
@@ -2005,7 +2348,7 @@
       const clock=new THREE.Clock();let frameCount=0;
       const metrics={phase:6,quality,frames:0,drawCalls:0,triangles:0,fps:0};let frameAverage=1/60;
       // Read-only inspection point for browser verification; not a runtime dependency.
-      Object.defineProperty(window,'harbourDiagnostics',{get:()=>({...metrics,renderer:gpuReport.renderer,paused,camera:camera.position.toArray(),target:controls.target.toArray(),reflectionSize:software||compatibilityRequested?0:quality==='high'?(safeMode?512:1024):(safeMode?256:512),safeMode,instancedMeshes:(()=>{let count=0;scene.traverse(x=>{if(x.isInstancedMesh)count++;});return count;})(),containerCount:containerSlots.length,containerBatches:containerBatches.length+containerDetailBatches.length,detailedContainers:containerDetailBatches.reduce((n,m)=>n+m.count,0),containerDetail,shipName:ship.name,quayCranes:craneStations.length,yardContainers:yardContainerCount,simulationTime,physicsSteps,fixedStep,waveHeight:seaHeight(0,0,simulationTime),cameraMode,audioMuted:sound.muted,audioState:sound.context?.state||'not started',audioVoices:sound.voices.size,timeOfDay,nightAmount,activeFloodlights:floodLights.filter(l=>l.intensity>0).length,beaconIntensity:beacon.intensity,windowEmission:glass.emissiveIntensity,craneCycles:craneLoads.map(l=>({state:l.state,owner:l.owner,x:l.x,y:l.y,truck:l.truck.toArray(),sway:l.sway,speed:l.speed,phase:l.phase})),boats:boatRoutes.map(r=>({name:r.boat.name,position:r.boat.position.toArray(),speed:r.speed,roll:r.boat.rotation.z,pitch:r.boat.rotation.x,heading:r.heading,wakeSamples:r.history.length}))})});
+      Object.defineProperty(window,'harbourDiagnostics',{get:()=>({...metrics,renderer:gpuReport.renderer,temporal:!!composer&&!!temporal?.enabled,paused,camera:camera.position.toArray(),target:controls.target.toArray(),reflectionSize:software||compatibilityRequested?0:quality==='high'?(safeMode?512:1024):(safeMode?256:512),safeMode,instancedMeshes:(()=>{let count=0;scene.traverse(x=>{if(x.isInstancedMesh)count++;});return count;})(),containerCount:containerSlots.length,containerBatches:containerBatches.length+containerDetailBatches.length,detailedContainers:containerDetailBatches.reduce((n,m)=>n+m.count,0),containerDetail,shipName:ship.name,quayCranes:craneStations.length,yardContainers:yardContainerCount,simulationTime,physicsSteps,fixedStep,waveHeight:seaHeight(0,0,simulationTime),cameraMode,audioMuted:sound.muted,audioState:sound.context?.state||'not started',audioVoices:sound.voices.size,timeOfDay,nightAmount,activeFloodlights:floodLights.filter(l=>l.intensity>0).length,beaconIntensity:beacon.intensity,windowEmission:glass.emissiveIntensity,craneCycles:craneLoads.map(l=>({state:l.state,owner:l.owner,x:l.x,y:l.y,truck:l.truck.toArray(),sway:l.sway,speed:l.speed,phase:l.phase})),boats:boatRoutes.map(r=>({name:r.boat.name,position:r.boat.position.toArray(),speed:r.speed,roll:r.boat.rotation.z,pitch:r.boat.rotation.x,heading:r.heading,wakeSamples:r.history.length}))})});
       function drawGPU(){
         if(gl.isContextLost())throw Error('WebGL context lost');
         renderer.info.reset();
@@ -2026,7 +2369,7 @@
             previousFrame=now;
             renderNextFrame();
           }
-          if(!shotMode)requestAnimationFrame(renderFrame);
+          if(!shotMode||!document.body.dataset.ready)requestAnimationFrame(renderFrame);
         }catch(error){
           clearTimeout(environmentTimer);
           fail(error);
@@ -2054,7 +2397,7 @@
           raster.draw();
         }
         // Adjust resolution only after sustained load, never during deterministic captures.
-        if(safeMode&&!fixedTime&&elapsed<.5&&frameCount>20){
+        if(!fixedTime&&elapsed<.5&&frameCount>20){
           windowTime+=elapsed;
           if(++frameWindow>=90){
             const fps=frameWindow/windowTime;
@@ -2064,7 +2407,8 @@
           }
         }
         frameCount++;metrics.frames=frameCount;metrics.quality=quality;
-        if(!document.body.dataset.ready&&(shotMode||software||frameCount>=2)){
+        const readyFrames=shotMode ? (temporal?.enabled ? 4 : 1) : 2;
+        if(!document.body.dataset.ready&&(software||frameCount>=readyFrames)){
           loading.classList.add('hidden');document.body.dataset.ready='true';
         }
       }
