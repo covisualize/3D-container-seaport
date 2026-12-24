@@ -254,7 +254,7 @@
       startupStage='download';
       const [THREE,{OrbitControls},gpu]=await loadEngine();
       const {Water,Sky,FullScreenQuad,EffectComposer,RenderPass,UnrealBloomPass,OutputPass,ShaderPass,FXAAShader}=gpu;
-      let maxSide=2048,supportsHDR=false;
+      let maxSide=2048,supportsHDR=false,swiftShader=false;
       if(!software)try{
         startupStage='Three.js renderer';
         if(gl.isContextLost())throw Error('Context lost during startup');
@@ -266,7 +266,11 @@
         Object.assign(gpuReport,{maxSide,attributes:gl.getContextAttributes(),version:gl.getParameter(gl.VERSION)});
         startupStage='GPU capabilities';
         supportsHDR=renderer.extensions.has('EXT_color_buffer_float')||renderer.extensions.has('EXT_color_buffer_half_float');
-        gpuReport.supportsHDR=supportsHDR;
+        // SwiftShader can exceed the browser watchdog before adaptive sizing starts.
+        // Keep desktop HDR effects and reduce the raster workload from the first frame.
+        const debugInfo=gl.getExtension('WEBGL_debug_renderer_info');
+        swiftShader=!!debugInfo&&/SwiftShader/i.test(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL));
+        Object.assign(gpuReport,{supportsHDR,swiftShader});
         renderer.outputColorSpace=THREE.SRGBColorSpace;
         renderer.toneMapping=THREE.ACESFilmicToneMapping;
         renderer.shadowMap.enabled=!compatibilityRequested;
@@ -483,6 +487,7 @@
       // Concentric grid gives the near harbour actual wave displacement without
       // spending fine triangles at the horizon. No third-party geometry assets.
       const waters={};
+      const reflectionSizes=safeMode||swiftShader?{high:512,low:256}:{high:1024,low:512};
       if(!software){
         const seaSegments=safeMode?96:160,seaRings=safeMode?64:112,seaVertices=[-90,0,0],seaIndices=[];
         for(let j=1;j<=seaRings;j++){
@@ -495,7 +500,7 @@
           seaIndices.push(a,c,b,b,c,d);
         }
         const waterGeometry=new THREE.BufferGeometry();waterGeometry.setAttribute('position',new THREE.Float32BufferAttribute(seaVertices,3));waterGeometry.setIndex(seaIndices);waterGeometry.computeVertexNormals();
-        for(const [quality,size] of [['high',safeMode?512:1024],['low',safeMode?256:512]]){
+        for(const [quality,size] of Object.entries(reflectionSizes)){
           const sea=new Water(waterGeometry,{textureWidth:size,textureHeight:size,waterNormals,
             sunDirection,sunColor:0xfff2d8,waterColor:0x0b4d53,distortionScale:8.5,fog:true});
           sea.rotation.x=-Math.PI/2;sea.position.y=.02;
@@ -1827,7 +1832,10 @@
         checkGPU=true;
         const w=Math.max(1,innerWidth),h=Math.max(1,innerHeight);
         const high=quality==='high';
-        const pixels=software?(high?520000:240000):compatibilityRequested?340000:safeMode?(high?1250000:620000):(high?2400000:1350000);
+        const pixels=software?(high?520000:240000):
+          swiftShader?(high?268800:168000):
+          compatibilityRequested?340000:
+          safeMode?(high?1250000:620000):(high?2400000:1350000);
         const limit=high?(safeMode?1.5:1.65):1;
         const ratio=budgetScale*Math.min(devicePixelRatio,limit,(software?2048:maxSide)/Math.max(w,h),Math.sqrt(pixels/(w*h)));
         if(software){
@@ -1857,7 +1865,7 @@
             if(temporal)temporal.enabled=value==='high';
             basePass.enabled=edgeAA.enabled=!temporal?.enabled;
           }
-          const resolution=value==='high'?(safeMode?1024:2048):(safeMode?512:1024);
+          const resolution=2*reflectionSizes[value];
           sun.shadow.mapSize.set(resolution,resolution);
           if(sun.shadow.map){sun.shadow.map.dispose();sun.shadow.map=null;}
           invalidateShadows();
@@ -2347,7 +2355,7 @@
       const clock=new THREE.Clock();let frameCount=0;
       const metrics={phase:6,quality,frames:0,drawCalls:0,triangles:0,fps:0};let frameAverage=1/60;
       // Read-only inspection point for browser verification; not a runtime dependency.
-      Object.defineProperty(window,'harbourDiagnostics',{get:()=>({...metrics,renderer:gpuReport.renderer,temporal:!!composer&&!!temporal?.enabled,paused,camera:camera.position.toArray(),target:controls.target.toArray(),reflectionSize:software||compatibilityRequested?0:quality==='high'?(safeMode?512:1024):(safeMode?256:512),safeMode,instancedMeshes:(()=>{let count=0;scene.traverse(x=>{if(x.isInstancedMesh)count++;});return count;})(),containerCount:containerSlots.length,containerBatches:containerBatches.length+containerDetailBatches.length,detailedContainers:containerDetailBatches.reduce((n,m)=>n+m.count,0),containerDetail,shipName:ship.name,quayCranes:craneStations.length,yardContainers:yardContainerCount,simulationTime,physicsSteps,fixedStep,waveHeight:seaHeight(0,0,simulationTime),cameraMode,audioMuted:sound.muted,audioState:sound.context?.state||'not started',audioVoices:sound.voices.size,timeOfDay,nightAmount,activeFloodlights:floodLights.filter(l=>l.intensity>0).length,beaconIntensity:beacon.intensity,windowEmission:glass.emissiveIntensity,craneCycles:craneLoads.map(l=>({state:l.state,owner:l.owner,x:l.x,y:l.y,truck:l.truck.toArray(),sway:l.sway,speed:l.speed,phase:l.phase})),boats:boatRoutes.map(r=>({name:r.boat.name,position:r.boat.position.toArray(),speed:r.speed,roll:r.boat.rotation.z,pitch:r.boat.rotation.x,heading:r.heading,wakeSamples:r.history.length}))})});
+      Object.defineProperty(window,'harbourDiagnostics',{get:()=>({...metrics,renderer:gpuReport.renderer,temporal:!!composer&&!!temporal?.enabled,paused,camera:camera.position.toArray(),target:controls.target.toArray(),reflectionSize:software||compatibilityRequested?0:reflectionSizes[quality],safeMode,instancedMeshes:(()=>{let count=0;scene.traverse(x=>{if(x.isInstancedMesh)count++;});return count;})(),containerCount:containerSlots.length,containerBatches:containerBatches.length+containerDetailBatches.length,detailedContainers:containerDetailBatches.reduce((n,m)=>n+m.count,0),containerDetail,shipName:ship.name,quayCranes:craneStations.length,yardContainers:yardContainerCount,simulationTime,physicsSteps,fixedStep,waveHeight:seaHeight(0,0,simulationTime),cameraMode,audioMuted:sound.muted,audioState:sound.context?.state||'not started',audioVoices:sound.voices.size,timeOfDay,nightAmount,activeFloodlights:floodLights.filter(l=>l.intensity>0).length,beaconIntensity:beacon.intensity,windowEmission:glass.emissiveIntensity,craneCycles:craneLoads.map(l=>({state:l.state,owner:l.owner,x:l.x,y:l.y,truck:l.truck.toArray(),sway:l.sway,speed:l.speed,phase:l.phase})),boats:boatRoutes.map(r=>({name:r.boat.name,position:r.boat.position.toArray(),speed:r.speed,roll:r.boat.rotation.z,pitch:r.boat.rotation.x,heading:r.heading,wakeSamples:r.history.length}))})});
       function drawGPU(){
         if(gl.isContextLost())throw Error('WebGL context lost');
         renderer.info.reset();
